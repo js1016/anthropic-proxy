@@ -1,0 +1,419 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import { readConfig, type Config } from "../src/config.js";
+import type { ConsoleOutput } from "../src/console-output.js";
+import type { FileLogger, RequestLogData } from "../src/file-logger.js";
+import { createProxyServer } from "../src/server.js";
+import { AzureAuthenticationError, type TokenProvider } from "../src/token-provider.js";
+import { createTestOutput } from "./console-fixture.js";
+import { createTestFileLogger } from "./file-log-fixture.js";
+
+const localKey = "test-local-key";
+const headers = { "x-api-key": localKey, "content-type": "application/json" };
+const message = { max_tokens: 32, messages: [{ role: "user", content: "OK" }] };
+
+async function startProxy(t: TestContext, options: {
+  fetch?: typeof globalThis.fetch;
+  tokenProvider?: TokenProvider;
+  config?: Partial<Config>;
+  output?: ConsoleOutput;
+  fileLogger?: FileLogger;
+} = {}): Promise<string> {
+  const config = {
+    ...readConfig({
+      LOCAL_API_KEY: localKey,
+      FOUNDRY_ENDPOINT: "https://example.services.ai.azure.com/anthropic/v1/messages",
+      AZURE_TENANT_ID: "test-tenant",
+    }),
+    ...options.config,
+  };
+  const output = options.output ?? createTestOutput().output;
+  const server = createProxyServer(config, {
+    tokenProvider: options.tokenProvider ?? { getToken: async () => "fake-entra-token", invalidate: () => {} },
+    fetch: options.fetch ?? (async () => Response.json({ content: [{ type: "text", text: "OK" }] })),
+    output,
+    fileLogger: options.fileLogger,
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.closeAllConnections();
+    server.close((error) => {
+      output.dispose();
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    });
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+function post(base: string, body: unknown = message): Promise<Response> {
+  return fetch(`${base}/v1/messages`, { method: "POST", headers, body: JSON.stringify(body) });
+}
+
+test("本地存活检查不调用 Azure；模型接口需要 key 且只提供配置的模型", async (t) => {
+  const base = await startProxy(t, {
+    tokenProvider: { getToken: async () => { throw new Error("不应获取令牌"); }, invalidate: () => {} },
+    fetch: async () => { throw new Error("不应调用上游"); },
+  });
+  assert.deepEqual(await (await fetch(`${base}/healthz`)).json(), { status: "ok" });
+  const denied = await fetch(`${base}/v1/models`);
+  assert.equal(denied.status, 401);
+  await denied.text();
+  const models = await (await fetch(`${base}/v1/models`, { headers })).json() as {
+    data: { id: string }[];
+    has_more: boolean;
+  };
+  assert.equal(models.data[0]?.id, "claude-opus-5-5");
+  assert.equal(models.has_more, false);
+  const detail = await fetch(`${base}/anthropic/v1/models/claude-opus-5-5`, { headers });
+  assert.equal(detail.status, 200);
+  await detail.text();
+});
+
+test("替换认证头，保留模型、工具调用、beta 和查询参数，并剔除不安全响应头", async (t) => {
+  const payload = {
+    ...message,
+    model: "custom-deployment",
+    stream: false,
+    tools: [{ name: "read_file", description: "读取文件", input_schema: { type: "object" } }],
+    thinking: { type: "adaptive" },
+  };
+  const result = { type: "message", content: [{ type: "tool_use", id: "tool-1", name: "read_file", input: {} }] };
+  const base = await startProxy(t, {
+    fetch: async (input, init) => {
+      assert.equal(String(input), "https://example.services.ai.azure.com/anthropic/v1/messages?beta=true");
+      const actual = new Headers(init?.headers);
+      assert.equal(actual.get("authorization"), "Bearer fake-entra-token");
+      assert.equal(actual.get("anthropic-version"), "2023-06-01");
+      assert.equal(actual.get("anthropic-beta"), "test-beta");
+      assert.equal(actual.get("x-api-key"), null);
+      assert.equal(actual.get("api-key"), null);
+      assert.equal(actual.get("cookie"), null);
+      assert.equal(init?.redirect, "manual");
+      assert.deepEqual(JSON.parse(init?.body as string), payload);
+      return Response.json(result, {
+        headers: {
+          "request-id": "upstream-request",
+          "content-encoding": "gzip",
+          "content-length": "99999",
+          "set-cookie": "must-not-forward=true",
+        },
+      });
+    },
+  });
+  const response = await fetch(`${base}/anthropic/v1/messages?beta=true`, {
+    method: "POST",
+    headers: {
+      ...headers,
+      authorization: "Bearer client-value-must-not-forward",
+      "api-key": "client-value-must-not-forward",
+      cookie: "must-not-forward=true",
+      "anthropic-beta": "test-beta",
+    },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("request-id"), "upstream-request");
+  assert.equal(response.headers.get("content-encoding"), null);
+  assert.equal(response.headers.get("content-length"), null);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.deepEqual(await response.json(), result);
+});
+
+test("接受本地 Bearer key，未提供模型时使用默认部署，并转发 token 计数接口", async (t) => {
+  const base = await startProxy(t, {
+    fetch: async (input, init) => {
+      assert.equal(String(input), "https://example.services.ai.azure.com/anthropic/v1/messages/count_tokens");
+      assert.equal(JSON.parse(init?.body as string).model, "claude-opus-5-5");
+      return Response.json({ input_tokens: 12 });
+    },
+  });
+  const response = await fetch(`${base}/messages/count_tokens`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${localKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ messages: message.messages }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { input_tokens: 12 });
+});
+
+test("缺失或错误的本地 key 不触发令牌获取或上游调用", async (t) => {
+  const base = await startProxy(t, {
+    tokenProvider: { getToken: async () => { throw new Error("不应获取令牌"); }, invalidate: () => {} },
+    fetch: async () => { throw new Error("不应调用上游"); },
+  });
+  for (const key of ["", "wrong-key"]) {
+    const response = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": key },
+      body: JSON.stringify(message),
+    });
+    assert.equal(response.status, 401);
+    assert.equal((await response.json() as { error: { type: string } }).error.type, "authentication_error");
+  }
+});
+
+test("在响应尚未完成时立即收到 SSE 首块，不缓冲完整回复", { timeout: 10_000 }, async (t) => {
+  const ui = createTestOutput();
+  const fileLogger = await createTestFileLogger(t);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const first = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"你"}}\n\n';
+  const last = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+  const base = await startProxy(t, {
+    output: ui.output,
+    fileLogger,
+    fetch: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+        controller.enqueue(encoder.encode(first));
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const response = await fetch(`${base}/v1/messages`, {
+    method: "POST", headers, body: JSON.stringify({ ...message, stream: true }), signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(response.headers.get("x-accel-buffering"), "no");
+  const reader = response.body!.getReader();
+  const firstChunk = await reader.read();
+  assert.equal(new TextDecoder().decode(firstChunk.value), first);
+  assert.ok(ui.frames.some((message) => message.includes("收到服务器响应")));
+  assert.equal(ui.stream.text, "");
+  stream.enqueue(encoder.encode(last));
+  stream.close();
+  const tail: Uint8Array[] = [];
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) {
+      break;
+    }
+    tail.push(next.value);
+  }
+  assert.equal(Buffer.concat(tail).toString("utf8"), last);
+  await flush();
+  const responseSize = ((Buffer.byteLength(first) + Buffer.byteLength(last)) / 1024).toFixed(2);
+  assert.match(ui.stream.text, new RegExp(`响应大小：${responseSize}k`));
+  await fileLogger.flush();
+  const files = await readdir(fileLogger.directory);
+  assert.equal(files.length, 1);
+  const data = JSON.parse(await readFile(join(fileLogger.directory, files[0]!), "utf8")) as RequestLogData;
+  assert.equal(data.response, first + last);
+});
+
+test("客户端取消读取流时取消上游请求", { timeout: 10_000 }, async (t) => {
+  let upstreamSignal!: AbortSignal;
+  const base = await startProxy(t, {
+    fetch: async (_input, init) => {
+      upstreamSignal = init!.signal!;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("event: ping\ndata: {}\n\n"));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const response = await post(base, { ...message, stream: true });
+  const reader = response.body!.getReader();
+  await reader.read();
+  await reader.cancel();
+  if (!upstreamSignal.aborted) {
+    await once(upstreamSignal, "abort", { signal: AbortSignal.timeout(5_000) });
+  }
+  assert.equal(upstreamSignal.aborted, true);
+});
+
+test("上游 401 后重新获取令牌且只重试一次", async (t) => {
+  let acquisitions = 0;
+  let calls = 0;
+  const invalidated: string[] = [];
+  const base = await startProxy(t, {
+    tokenProvider: {
+      getToken: async () => `fake-token-${++acquisitions}`,
+      invalidate: (token) => { invalidated.push(token); },
+    },
+    fetch: async (_input, init) => {
+      calls++;
+      assert.equal(new Headers(init?.headers).get("authorization"), `Bearer fake-token-${calls}`);
+      return Response.json({ error: { type: "authentication_error" } }, { status: 401 });
+    },
+  });
+  const response = await post(base);
+  assert.equal(response.status, 401);
+  await response.text();
+  assert.equal(calls, 2);
+  assert.equal(acquisitions, 2);
+  assert.deepEqual(invalidated, ["fake-token-1"]);
+});
+
+test("上游 429 状态、错误正文和限流头原样返回且不重试", async (t) => {
+  let calls = 0;
+  const result = { type: "error", error: { type: "rate_limit_error", message: "limited" } };
+  const base = await startProxy(t, {
+    fetch: async () => {
+      calls++;
+      return Response.json(result, {
+        status: 429,
+        headers: { "retry-after": "5", "anthropic-ratelimit-requests-remaining": "0", "apim-request-id": "trace-1" },
+      });
+    },
+  });
+  const response = await post(base);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("retry-after"), "5");
+  assert.equal(response.headers.get("anthropic-ratelimit-requests-remaining"), "0");
+  assert.equal(response.headers.get("apim-request-id"), "trace-1");
+  assert.deepEqual(await response.json(), result);
+  assert.equal(calls, 1);
+});
+
+test("无效 JSON、非对象、错误模型类型和未知路由均不调用上游", async (t) => {
+  const base = await startProxy(t, { fetch: async () => { throw new Error("不应调用上游"); } });
+  for (const body of ["{", "null", "[]", '{"model":42}', '{"model":""}']) {
+    const response = await fetch(`${base}/v1/messages`, { method: "POST", headers, body });
+    assert.equal(response.status, 400);
+    await response.text();
+  }
+  const unknown = await fetch(`${base}/v1/messages/batches`, { headers });
+  assert.equal(unknown.status, 404);
+  await unknown.text();
+  const wrongMethod = await fetch(`${base}/v1/messages`, { headers });
+  assert.equal(wrongMethod.status, 405);
+  assert.equal(wrongMethod.headers.get("allow"), "POST");
+  await wrongMethod.text();
+});
+
+test("超限请求可以收到 413，而不是连接被直接重置", async (t) => {
+  const base = await startProxy(t, {
+    config: { maxRequestBodyBytes: 8 },
+    fetch: async () => { throw new Error("不应调用上游"); },
+  });
+  const response = await post(base);
+  assert.equal(response.status, 413);
+  assert.equal((await response.json() as { error: { type: string } }).error.type, "request_too_large");
+});
+
+test("上游请求超时会被取消并返回 504", { timeout: 10_000 }, async (t) => {
+  let cancelled = false;
+  const base = await startProxy(t, {
+    config: { requestTimeoutMs: 100 },
+    fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => {
+        cancelled = true;
+        reject(new Error("模拟取消"));
+      }, { once: true });
+    }),
+  });
+  const response = await post(base);
+  assert.equal(response.status, 504);
+  await response.text();
+  assert.equal(cancelled, true);
+});
+
+test("Azure 认证失败返回安全诊断；上游重定向不会跟随", async (t) => {
+  const deniedBase = await startProxy(t, {
+    tokenProvider: { getToken: async () => { throw new AzureAuthenticationError(); }, invalidate: () => {} },
+  });
+  const denied = await post(deniedBase);
+  assert.equal(denied.status, 503);
+  assert.match(await denied.text(), /浏览器登录/);
+
+  let calls = 0;
+  const redirectBase = await startProxy(t, {
+    fetch: async () => {
+      calls++;
+      return new Response(null, { status: 307, headers: { location: "https://must-not-follow.invalid" } });
+    },
+  });
+  const response = await post(redirectBase);
+  assert.equal(response.status, 502);
+  assert.match(await response.text(), /重定向/);
+  assert.equal(calls, 1);
+});
+
+test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小只保留一条汇总", async (t) => {
+  const ui = createTestOutput();
+  const rawBody = JSON.stringify({ ...message, messages: [{ role: "user", content: "你好，世界。".repeat(50) }] }, null, 2);
+  const result = { content: [{ type: "text", text: "已经收到。".repeat(70) }] };
+  let complete!: (response: Response) => void;
+  let notifySent!: () => void;
+  const sent = new Promise<void>((resolve) => { notifySent = resolve; });
+  const base = await startProxy(t, {
+    output: ui.output,
+    fetch: async () => {
+      notifySent();
+      return new Promise<Response>((resolve) => { complete = resolve; });
+    },
+  });
+  const pending = fetch(`${base}/v1/messages`, { method: "POST", headers, body: rawBody });
+  await sent;
+  const requestSize = (Buffer.byteLength(rawBody) / 1024).toFixed(2);
+  assert.ok(ui.frames.some((line) => line.includes("收到本地客户端请求")));
+  assert.match(ui.frames.at(-1)!, new RegExp(`已转发请求至服务器（${requestSize}k），等待响应中`));
+  assert.equal(ui.stream.text, "");
+  complete(Response.json(result));
+  const response = await pending;
+  await response.text();
+  await flush();
+  const responseSize = (Buffer.byteLength(JSON.stringify(result)) / 1024).toFixed(2);
+  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求大小：${requestSize}k，响应大小：${responseSize}k，总用时：\\d+\\.\\ds`));
+  assert.equal(ui.stream.text.trim().split("\n").length, 1);
+  assert.doesNotMatch(ui.stream.text, /[0-9a-f]{8}-[0-9a-f-]{27,}/i);
+});
+
+test("转发前日志已保存客户端原始 JSON，完成后补齐上游 JSON，不记录认证头或本地探测", async (t) => {
+  const fileLogger = await createTestFileLogger(t);
+  let notifySent!: () => void;
+  let complete!: (response: Response) => void;
+  const sent = new Promise<void>((resolve) => { notifySent = resolve; });
+  const base = await startProxy(t, {
+    fileLogger,
+    fetch: async (_input, init) => {
+      assert.equal(JSON.parse(init?.body as string).model, "claude-opus-5-5");
+      notifySent();
+      return new Promise<Response>((resolve) => { complete = resolve; });
+    },
+  });
+  const pending = post(base);
+  await sent;
+  await fileLogger.flush();
+  const files = await readdir(fileLogger.directory);
+  assert.equal(files.length, 1);
+  const path = join(fileLogger.directory, files[0]!);
+  const initial = JSON.parse(await readFile(path, "utf8")) as RequestLogData;
+  assert.deepEqual(initial.request, message);
+  assert.equal(initial.response, null);
+  assert.equal(initial.timeTaken, 0);
+  assert.equal(initial.endTime, null);
+  const result = { content: [{ type: "text", text: "原始上游回复" }] };
+  complete(Response.json(result));
+  await (await pending).text();
+  await flush();
+  await fileLogger.flush();
+  const text = await readFile(path, "utf8");
+  const finished = JSON.parse(text) as RequestLogData;
+  assert.deepEqual(finished.request, message);
+  assert.deepEqual(finished.response, result);
+  assert.match(finished.startTime, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.match(finished.endTime!, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+  assert.ok(finished.timeTaken >= 0);
+  assert.doesNotMatch(text, /fake-entra-token|test-local-key|authorization|x-api-key/i);
+  await (await fetch(`${base}/healthz`)).text();
+  await (await fetch(`${base}/v1/models`, { headers })).text();
+  await fileLogger.flush();
+  assert.equal((await readdir(fileLogger.directory)).length, 1);
+});

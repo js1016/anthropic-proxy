@@ -1,0 +1,27 @@
+{
+  "name": "anthropic-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "连接 Azure AI Foundry 的本地 Anthropic API 代理",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx src\\index.ts",
+    "build": "tsc --project tsconfig.json",
+    "start": "node --enable-source-maps dist\\index.js",
+    "typecheck": "tsc --project tsconfig.test.json",
+    "test": "tsx --test test\\config.test.ts test\\arguments.test.ts test\\file-logger.test.ts test\\authentication.test.ts test\\token-provider.test.ts test\\console-output.test.ts test\\server.test.ts"
+  },
+  "dependencies": {
+    "@azure/msal-node": "^7.2.1",
+    "log-update": "^8.0.0",
+    "open": "^11.0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
