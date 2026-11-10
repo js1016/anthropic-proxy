@@ -347,14 +347,19 @@ test("Azure 认证失败返回安全诊断；上游重定向不会跟随", async
 
 test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小只保留一条汇总", async (t) => {
   const ui = createTestOutput();
-  const rawBody = JSON.stringify({ ...message, messages: [{ role: "user", content: "你好，世界。".repeat(50) }] }, null, 2);
+  const rawBody = JSON.stringify({
+    ...message,
+    output_config: { effort: "medium" },
+    messages: [{ role: "user", content: "你好，世界。".repeat(50) }],
+  }, null, 2);
   const result = { content: [{ type: "text", text: "已经收到。".repeat(70) }] };
   let complete!: (response: Response) => void;
   let notifySent!: () => void;
   const sent = new Promise<void>((resolve) => { notifySent = resolve; });
   const base = await startProxy(t, {
     output: ui.output,
-    fetch: async () => {
+    fetch: async (_input, init) => {
+      assert.equal(JSON.parse(init?.body as string).output_config.effort, "medium");
       notifySent();
       return new Promise<Response>((resolve) => { complete = resolve; });
     },
@@ -363,14 +368,14 @@ test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小�
   await sent;
   const requestSize = (Buffer.byteLength(rawBody) / 1024).toFixed(2);
   assert.ok(ui.frames.some((line) => line.includes("收到本地客户端请求")));
-  assert.match(ui.frames.at(-1)!, new RegExp(`已转发请求至服务器（${requestSize}k），等待响应中`));
+  assert.match(ui.frames.at(-1)!, new RegExp(`已转发请求至服务器（${requestSize}k），请求effort值：medium，等待响应中`));
   assert.equal(ui.stream.text, "");
   complete(Response.json(result));
   const response = await pending;
   await response.text();
   await flush();
   const responseSize = (Buffer.byteLength(JSON.stringify(result)) / 1024).toFixed(2);
-  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求大小：${requestSize}k，响应大小：${responseSize}k，总用时：\\d+\\.\\ds`));
+  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求effort值：medium，请求大小：${requestSize}k，响应大小：${responseSize}k，总用时：\\d+\\.\\ds`));
   assert.equal(ui.stream.text.trim().split("\n").length, 1);
   assert.doesNotMatch(ui.stream.text, /[0-9a-f]{8}-[0-9a-f-]{27,}/i);
 });

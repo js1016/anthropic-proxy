@@ -2,6 +2,7 @@ import { createAuthenticatedTokenProvider } from "./authentication.js";
 import { readArguments } from "./arguments.js";
 import { loadEnvironment, readConfig } from "./config.js";
 import { consoleOutput } from "./console-output.js";
+import { registerCopilotProvider } from "./copilot-provider.js";
 import { createFileLogger } from "./file-logger.js";
 import { createProxyServer } from "./server.js";
 import { AzureAuthenticationError } from "./token-provider.js";
@@ -12,6 +13,12 @@ async function main(): Promise<void> {
   loadEnvironment();
   const config = readConfig();
   const fileLogger = await createFileLogger(args.writeLogs, { startedAt, onError: consoleOutput.error });
+  const copilot = await registerCopilotProvider(config);
+  if (copilot.status === "missing-directory") {
+    consoleOutput.log("[Copilot CLI] 未发现用户目录中的 .copilot，跳过自动配置。");
+  } else if (copilot.status === "failed") {
+    consoleOutput.error(`[Copilot CLI] ${copilot.message}`);
+  }
   const tokenProvider = await createAuthenticatedTokenProvider(config, { log: consoleOutput.log });
 
   const server = createProxyServer(config, { tokenProvider, fileLogger });
@@ -42,6 +49,7 @@ async function main(): Promise<void> {
     model: config.defaultModel,
     upstream: `${config.foundryBaseUrl}/v1/messages`,
     logDirectory: fileLogger?.directory,
+    copilot: copilot.status === "configured" ? copilot : undefined,
   });
 
   let stopping = false;

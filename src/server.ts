@@ -102,14 +102,20 @@ function readJson(request: IncomingMessage, limit: number, signal: AbortSignal, 
     };
     const onEnd = () => {
       cleanup();
-      progress.received();
       void fileLog?.requestReceived();
       try {
         const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         if (typeof body !== "object" || body === null || Array.isArray(body)) {
           throw new Error();
         }
-        resolve(body as Record<string, unknown>);
+        const payload = body as Record<string, unknown>;
+        const outputConfig = payload.output_config;
+        progress.received(
+          typeof outputConfig === "object" && outputConfig !== null
+            ? (outputConfig as Record<string, unknown>).effort
+            : undefined,
+        );
+        resolve(payload);
       } catch {
         reject(new HttpError(400, "invalid_request_error", "请求体必须是有效的 JSON 对象。"));
       }
@@ -194,7 +200,10 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
     let fileLog: RequestFileLog | undefined;
     const requestId = randomUUID();
     const declaredBytes = Number(request.headers["content-length"]);
-    const progress = output.startRequest(Number.isSafeInteger(declaredBytes) && declaredBytes >= 0 ? declaredBytes : 0);
+    const progress = output.startRequest(
+      Number.isSafeInteger(declaredBytes) && declaredBytes >= 0 ? declaredBytes : 0,
+      request.method === "POST",
+    );
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {

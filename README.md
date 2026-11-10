@@ -42,6 +42,32 @@ npm run dev
 
 Base URL 不要附加 `/v1/messages`；修改端口后同步调整地址。
 
+Copilot app 的模型设置：Max prompt tokens `1000000`、Max output tokens `64000`，启用 Max effort 能力并勾选 Supports image input。**模型编辑页只声明支持哪些 effort，使用时还需在会话里选择 Max。** 启动信息区会显示同样的提示。
+
+### GitHub Copilot CLI
+
+启动时若发现 `%USERPROFILE%\.copilot` 目录，会自动创建或更新其中的 `providers.json`，保留其他 provider/model 配置。目录不存在时跳过；已有文件格式有误时保留原文件并提示。
+
+服务就绪后，控制台会显示配置位置和启动命令，例如：
+
+```powershell
+copilot --model 'anthropic-proxy/claude-opus-5-5' --context long_context --reasoning-effort max
+```
+
+配置会同步本地地址、API key 和模型部署名，并写入总窗口 `1000000`、输入预算 `1000000`、输出上限 `64000`；请妥善保管用户目录中的配置文件。1M 是输入和输出共享的窗口，输入接近上限时，可生成的输出会相应减少。
+
+### Claude Code
+
+安装 Azure CLI 和 Claude Code 后，可直接连接 Foundry，无需启动本地代理：
+
+```powershell
+.\start-claude.ps1
+```
+
+脚本读取项目 `.env` 的 `AZURE_TENANT_ID`、`FOUNDRY_ENDPOINT` 和 `DEFAULT_MODEL`；租户不匹配或登录失效时会提示并运行 `az login`，需要你完成登录/MFA。优先从 PATH 查找 Claude Code，再检查 `%USERPROFILE%\.local\bin\claude.exe`。
+
+启动前会询问工作目录，回车沿用当前目录，无效路径会重新提示；始终读取脚本所在项目的 `.env`。Opus/Sonnet/Haiku 别名均指向 `DEFAULT_MODEL`，参数可透传（例如 `.\start-claude.ps1 --continue`），退出后恢复原目录和环境变量。
+
 ## 请求日志
 
 默认不写文件日志，需要时开启：
