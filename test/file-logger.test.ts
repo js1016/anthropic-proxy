@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { access, readFile, readdir, rename } from "node:fs/promises";
 import { basename } from "node:path";
 import { test } from "node:test";
-import { createFileLogger, type RequestLogData } from "../src/file-logger.js";
+import { createFileLogger, type RequestLogData, type UpstreamErrorResponse } from "../src/file-logger.js";
 import { createLogRoot } from "./file-log-fixture.js";
 
 async function readLog(path: string): Promise<RequestLogData> {
@@ -101,4 +101,21 @@ test("写入失败不会抛给代理，只报告一次安全诊断", async (t) =
   assert.equal(errors.length, 1);
   assert.match(errors[0]!, /写入失败.*ENOENT/);
   assert.doesNotMatch(errors[0]!, /private-body/);
+});
+
+test("重试前的上游 401 原因单独保留，最终成功 response 仍是原始正文", async (t) => {
+  const logger = await createFileLogger(true, { rootDirectory: await createLogRoot(t) });
+  assert.ok(logger);
+  const entry = logger.startRequest();
+  entry.responseReceived("application/json", { statusCode: 401, statusText: "Unauthorized", headers: { "request-id": "old-token" } });
+  entry.appendResponse(Buffer.from('{"error":{"message":"token expired"}}'));
+  entry.responseReceived("application/json", { statusCode: 200, statusText: "OK", headers: {} });
+  entry.appendResponse(Buffer.from('{"content":[{"type":"text","text":"OK"}]}'));
+  await entry.finish();
+  const log = await readLog(entry.path);
+  assert.deepEqual(log.response, { content: [{ type: "text", text: "OK" }] });
+  const previous = log.upstreamErrors?.[0] as UpstreamErrorResponse;
+  assert.equal(previous.statusCode, 401);
+  assert.deepEqual(previous.body, { error: { message: "token expired" } });
+  assert.equal(log.proxyError, undefined);
 });

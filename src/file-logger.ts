@@ -1,7 +1,9 @@
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { formatTimestamp } from "./date-time.js";
+import type { ProxyErrorRecord } from "./error-diagnostics.js";
 
 interface Options {
   rootDirectory?: string;
@@ -16,6 +18,18 @@ export interface RequestLogData {
   timeTaken: number;
   startTime: string;
   endTime: string | null;
+  proxyError?: ProxyErrorRecord;
+  upstreamErrors?: UpstreamErrorResponse[];
+}
+
+export interface UpstreamResponseInfo {
+  statusCode: number;
+  statusText: string;
+  headers: Record<string, string>;
+}
+
+export interface UpstreamErrorResponse extends UpstreamResponseInfo {
+  body: unknown;
 }
 
 function decodeBody(chunks: Buffer[], json: boolean): unknown {
@@ -28,6 +42,21 @@ function decodeBody(chunks: Buffer[], json: boolean): unknown {
     }
   }
   return text;
+}
+
+async function replaceSnapshot(temporary: string, destination: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temporary, destination);
+      return;
+    } catch (error) {
+      // Windows 上读取日志或编辑器扫描时，文件句柄可能短暂阻止替换。
+      if (attempt === 4 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+        throw error;
+      }
+      await delay(10 * 2 ** attempt);
+    }
+  }
 }
 
 export async function createFileLogger(enabled: boolean, options: Options = {}): Promise<FileLogger | undefined> {
@@ -90,6 +119,7 @@ export class RequestFileLog {
   private responseChunks: Buffer[] = [];
   private requestCaptured = false;
   private responseIsJson = false;
+  private responseInfo?: UpstreamResponseInfo;
   private finished = false;
   private failed = false;
   private queue = Promise.resolve();
@@ -119,8 +149,23 @@ export class RequestFileLog {
     return this.save();
   }
 
-  responseReceived(contentType: string | null): void {
+  responseReceived(contentType: string | null, info?: UpstreamResponseInfo): void {
+    if (this.responseInfo && this.responseInfo.statusCode !== 200) {
+      this.data.upstreamErrors ??= [];
+      this.data.upstreamErrors.push(this.makeResponse() as UpstreamErrorResponse);
+    }
+    this.responseChunks = [];
+    this.responseInfo = info;
     this.responseIsJson = /^application\/(?:[\w.-]+\+)?json\b/i.test(contentType ?? "");
+    this.data.response = this.makeResponse();
+    if (info && info.statusCode !== 200) {
+      void this.save();
+    }
+  }
+
+  recordProxyError(error: ProxyErrorRecord): void {
+    this.data.proxyError = error;
+    void this.save();
   }
 
   appendResponse(chunk: Buffer): void {
@@ -135,11 +180,16 @@ export class RequestFileLog {
     if (!this.requestCaptured) {
       void this.requestReceived();
     }
-    this.data.response = this.responseChunks.length > 0 ? decodeBody(this.responseChunks, this.responseIsJson) : null;
+    this.data.response = this.makeResponse();
     this.responseChunks = [];
     this.data.timeTaken = Math.max(0, endedAt - this.startedAt);
     this.data.endTime = formatTimestamp(endedAt, true);
     return this.save();
+  }
+
+  private makeResponse(): unknown {
+    const body = this.responseChunks.length > 0 ? decodeBody(this.responseChunks, this.responseIsJson) : null;
+    return this.responseInfo && this.responseInfo.statusCode !== 200 ? { ...this.responseInfo, body } : body;
   }
 
   private save(): Promise<void> {
@@ -161,7 +211,7 @@ export class RequestFileLog {
       const temporary = `${this.path}.tmp`;
       try {
         await writeFile(temporary, content, { encoding: "utf8", mode: 0o600 });
-        await rename(temporary, this.path);
+        await replaceSnapshot(temporary, this.path);
       } catch (error) {
         this.reportFailure(error);
         await unlink(temporary).catch(() => {});

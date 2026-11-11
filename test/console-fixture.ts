@@ -16,7 +16,7 @@ export class MemoryStream extends Writable {
   }
 }
 
-export function createTestOutput(options: { tty?: boolean; now?: () => number; errorStream?: NodeJS.WritableStream } = {}) {
+export function createTestOutput(options: { tty?: boolean; now?: () => number; errorStream?: NodeJS.WritableStream; colors?: boolean } = {}) {
   const stream = new MemoryStream(options.tty ?? true);
   const frames: string[] = [];
   let tick: (() => void) | undefined;
@@ -27,7 +27,7 @@ export function createTestOutput(options: { tty?: boolean; now?: () => number; e
     stream,
     errorStream: options.errorStream,
     now: options.now,
-    colors: false,
+    colors: options.colors ?? false,
     renderer,
     schedule: (callback, intervalMs) => {
       tick = callback;

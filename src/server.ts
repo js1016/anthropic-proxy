@@ -1,17 +1,21 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Readable, Transform } from "node:stream";
+import { createServer, STATUS_CODES, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { Config } from "./config.js";
 import { consoleOutput, type ConsoleOutput, type RequestProgress } from "./console-output.js";
-import type { FileLogger, RequestFileLog } from "./file-logger.js";
+import type { FileLogger, RequestFileLog, UpstreamResponseInfo } from "./file-logger.js";
+import { describeError, errorSummary, redactDiagnostic, upstreamErrorReason, type ProxyErrorRecord } from "./error-diagnostics.js";
+import { createIdleTimeout, upstreamIdleTimeoutMs, UpstreamIdleTimeoutError, type TimeoutScheduler } from "./idle-timeout.js";
 import { AzureAuthenticationError, type TokenProvider } from "./token-provider.js";
+import { createUpstreamClient } from "./upstream-client.js";
 
 interface Dependencies {
   tokenProvider: TokenProvider;
   fetch?: typeof globalThis.fetch;
   output?: ConsoleOutput;
   fileLogger?: FileLogger;
+  scheduleTimeout?: TimeoutScheduler;
 }
 
 class HttpError extends Error {
@@ -21,6 +25,7 @@ class HttpError extends Error {
     message: string,
   ) {
     super(message);
+    this.name = "HttpError";
   }
 }
 
@@ -157,36 +162,68 @@ function makeUpstreamHeaders(request: IncomingMessage, token: string): Headers {
   return headers;
 }
 
-async function copyResponse(upstream: Response, response: ServerResponse, signal: AbortSignal, progress: RequestProgress, fileLog?: RequestFileLog): Promise<void> {
-  response.statusCode = upstream.status;
-  for (const [name, value] of upstream.headers) {
-    if (responseHeaders.has(name) || name.startsWith("anthropic-ratelimit-") || name.startsWith("x-ratelimit-")) {
+function responseInfo(upstream: Response): UpstreamResponseInfo {
+  return {
+    statusCode: upstream.status,
+    statusText: upstream.statusText || STATUS_CODES[upstream.status] || "",
+    headers: Object.fromEntries([...upstream.headers].filter(([name]) =>
+      responseHeaders.has(name) || name.startsWith("anthropic-ratelimit-") || name.startsWith("x-ratelimit-"),
+    )),
+  };
+}
+
+async function copyResponse(
+  upstream: Response,
+  response: ServerResponse | undefined,
+  signal: AbortSignal,
+  progress: RequestProgress,
+  onActivity: () => void,
+  fileLog?: RequestFileLog,
+): Promise<string> {
+  if (response) {
+    response.statusCode = upstream.status;
+    for (const [name, value] of Object.entries(responseInfo(upstream).headers)) {
       response.setHeader(name, value);
     }
+    // fetch 可能已经解压响应，因此不复制上游 content-length 和 content-encoding。
+    response.setHeader("cache-control", "no-store");
+    if (upstream.headers.get("content-type")?.includes("text/event-stream")) {
+      response.setHeader("cache-control", "no-cache, no-transform");
+      response.setHeader("x-accel-buffering", "no");
+      response.flushHeaders();
+    }
   }
-  // fetch 可能已经解压响应，因此不复制上游 content-length 和 content-encoding。
-  response.setHeader("cache-control", "no-store");
-  if (upstream.headers.get("content-type")?.includes("text/event-stream")) {
-    response.setHeader("cache-control", "no-cache, no-transform");
-    response.setHeader("x-accel-buffering", "no");
-    response.flushHeaders();
-  }
+  const preview: Buffer[] = [];
+  let previewLength = 0;
   if (upstream.body) {
     const counter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
-        progress.addResponseBytes(chunk.length);
+        if (chunk.length > 0) {
+          onActivity();
+        }
+        if (response) {
+          progress.addResponseBytes(chunk.length);
+        }
+        if (upstream.status !== 200 && previewLength < 8192) {
+          const part = chunk.subarray(0, 8192 - previewLength);
+          preview.push(part);
+          previewLength += part.length;
+        }
         fileLog?.appendResponse(chunk);
         callback(null, chunk);
       },
     });
-    await pipeline(Readable.fromWeb(upstream.body), counter, response, { signal });
+    const destination = response ?? new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+    await pipeline(Readable.fromWeb(upstream.body), counter, destination, { signal });
   } else {
-    response.end();
+    response?.end();
   }
+  return Buffer.concat(preview).toString("utf8");
 }
 
 export function createProxyServer(config: Config, dependencies: Dependencies): Server {
-  const upstreamFetch = dependencies.fetch ?? globalThis.fetch;
+  const upstreamClient = dependencies.fetch ? undefined : createUpstreamClient();
+  const upstreamFetch = dependencies.fetch ?? upstreamClient!.fetch;
   const output = dependencies.output ?? consoleOutput;
   const model = {
     id: config.defaultModel,
@@ -205,15 +242,12 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       request.method === "POST",
     );
     const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new Error("请求超时"));
-    }, config.requestTimeoutMs);
-    timer.unref();
+    const idle = createIdleTimeout(() => controller.abort(new UpstreamIdleTimeoutError()), dependencies.scheduleTimeout);
+    let stage: ProxyErrorRecord["stage"] = "request";
+    const secrets = new Set([config.localApiKey]);
     const onDisconnect = () => {
-      if (!response.writableFinished) {
-        controller.abort(new Error("客户端已断开连接"));
+      if (!response.writableFinished && !controller.signal.aborted) {
+        controller.abort(Object.assign(new Error("客户端在消息完成前断开连接。"), { code: "CLIENT_DISCONNECTED" }));
       }
     };
     request.once("aborted", onDisconnect);
@@ -282,32 +316,63 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
 
       const send = async (token: string) => {
         controller.signal.throwIfAborted();
+        stage = "upstream-request";
         progress.forwarded();
-        return upstreamFetch(upstreamUrl, {
+        idle.reset();
+        const upstream = await abortable(upstreamFetch(upstreamUrl, {
           method: "POST",
           headers: makeUpstreamHeaders(request, token),
           body: encodedBody,
           redirect: "manual",
           signal: controller.signal,
-        });
+        }), controller.signal);
+        idle.reset();
+        stage = "upstream-response";
+        fileLog?.responseReceived(upstream.headers.get("content-type"), responseInfo(upstream));
+        return upstream;
       };
 
+      stage = "authentication";
       let token = await abortable(dependencies.tokenProvider.getToken(), controller.signal);
+      secrets.add(token);
       let upstream = await send(token);
       if (upstream.status === 401) {
-        await upstream.body?.cancel();
+        await copyResponse(upstream, undefined, controller.signal, progress, idle.reset, fileLog);
         dependencies.tokenProvider.invalidate(token);
+        stage = "authentication";
         token = await abortable(dependencies.tokenProvider.getToken(), controller.signal);
+        secrets.add(token);
         upstream = await send(token);
       }
       if (upstream.status >= 300 && upstream.status < 400) {
-        await upstream.body?.cancel();
+        await copyResponse(upstream, undefined, controller.signal, progress, idle.reset, fileLog);
         throw new HttpError(502, "api_error", "Foundry 返回了重定向，请检查 FOUNDRY_ENDPOINT；代理不会跟随重定向。");
       }
       progress.responseReceived();
-      fileLog?.responseReceived(upstream.headers.get("content-type"));
-      await copyResponse(upstream, response, controller.signal, progress, fileLog);
+      const errorPreview = await copyResponse(upstream, response, controller.signal, progress, idle.reset, fileLog);
+      if (upstream.status !== 200) {
+        progress.fail(upstreamErrorReason(upstream.status, responseInfo(upstream).statusText, errorPreview, secrets));
+      }
     } catch (error) {
+      const failedStage = stage as ProxyErrorRecord["stage"];
+      const timedOut = controller.signal.reason instanceof UpstreamIdleTimeoutError;
+      const failure = timedOut || (controller.signal.aborted && error instanceof Error && error.name === "AbortError")
+        ? controller.signal.reason : error;
+      const details = describeError(failure, secrets);
+      const status = timedOut ? 504 : error instanceof HttpError ? error.status : error instanceof AzureAuthenticationError ? 503 : 502;
+      const message = timedOut || error instanceof HttpError || error instanceof AzureAuthenticationError
+        ? redactDiagnostic((failure as Error).message, secrets)
+        : `${failedStage === "upstream-response" ? "上游响应转发失败" : "请求处理失败"}：${errorSummary(details)}`;
+      const record: ProxyErrorRecord = {
+        statusCode: response.headersSent ? response.statusCode : response.destroyed ? null : status,
+        responseStarted: response.headersSent,
+        stage: failedStage,
+        message,
+        error: details,
+      };
+      fileLog ??= dependencies.fileLogger?.startRequest(startedAt);
+      fileLog?.recordProxyError(record);
+      progress.fail(message);
       if (response.destroyed) {
         return;
       }
@@ -318,18 +383,10 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       }
       request.resume();
       response.setHeader("connection", "close");
-      if (timedOut) {
-        progress.setResponseBytes(sendError(response, 504, "api_error", "请求超时，请检查网络或增大 REQUEST_TIMEOUT_MS。", requestId));
-      } else if (error instanceof HttpError) {
-        progress.setResponseBytes(sendError(response, error.status, error.type, error.message, requestId));
-      } else if (error instanceof AzureAuthenticationError) {
-        progress.setResponseBytes(sendError(response, 503, "api_error", error.message, requestId));
-      } else {
-        progress.setResponseBytes(sendError(response, 502, "api_error", "无法连接 Foundry，请检查网络、企业代理和受信任的 TLS 证书。", requestId));
-      }
+      progress.setResponseBytes(sendError(response, status, error instanceof HttpError ? error.type : "api_error", message, requestId));
     } finally {
       const endedAt = Date.now();
-      clearTimeout(timer);
+      idle.dispose();
       request.off("aborted", onDisconnect);
       response.off("close", onDisconnect);
       progress.finish(response.headersSent ? response.statusCode : undefined, response.destroyed && !response.writableFinished);
@@ -340,7 +397,12 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
   const server = createServer((request, response) => {
     void handle(request, response);
   });
-  server.requestTimeout = config.requestTimeoutMs;
-  server.headersTimeout = Math.min(config.requestTimeoutMs, 60_000);
+  server.requestTimeout = upstreamIdleTimeoutMs;
+  server.headersTimeout = 60_000;
+  server.once("close", () => {
+    void upstreamClient?.close().catch((error: unknown) => {
+      output.error(`关闭上游连接失败：${errorSummary(describeError(error, [config.localApiKey]))}`);
+    });
+  });
   return server;
 }

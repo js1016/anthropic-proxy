@@ -6,11 +6,13 @@ import { test, type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { readConfig, type Config } from "../src/config.js";
 import type { ConsoleOutput } from "../src/console-output.js";
-import type { FileLogger, RequestLogData } from "../src/file-logger.js";
+import type { FileLogger, RequestLogData, UpstreamErrorResponse } from "../src/file-logger.js";
+import type { TimeoutScheduler } from "../src/idle-timeout.js";
 import { createProxyServer } from "../src/server.js";
 import { AzureAuthenticationError, type TokenProvider } from "../src/token-provider.js";
 import { createTestOutput } from "./console-fixture.js";
 import { createTestFileLogger } from "./file-log-fixture.js";
+import { createTestTimeouts } from "./timeout-fixture.js";
 
 const localKey = "test-local-key";
 const headers = { "x-api-key": localKey, "content-type": "application/json" };
@@ -22,6 +24,7 @@ async function startProxy(t: TestContext, options: {
   config?: Partial<Config>;
   output?: ConsoleOutput;
   fileLogger?: FileLogger;
+  scheduleTimeout?: TimeoutScheduler;
 } = {}): Promise<string> {
   const config = {
     ...readConfig({
@@ -37,6 +40,7 @@ async function startProxy(t: TestContext, options: {
     fetch: options.fetch ?? (async () => Response.json({ content: [{ type: "text", text: "OK" }] })),
     output,
     fileLogger: options.fileLogger,
+    scheduleTimeout: options.scheduleTimeout,
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -63,6 +67,14 @@ async function startProxy(t: TestContext, options: {
 
 function post(base: string, body: unknown = message): Promise<Response> {
   return fetch(`${base}/v1/messages`, { method: "POST", headers, body: JSON.stringify(body) });
+}
+
+async function loggedRequest(logger: FileLogger): Promise<RequestLogData> {
+  await flush();
+  await logger.flush();
+  const files = await readdir(logger.directory);
+  assert.equal(files.length, 1);
+  return JSON.parse(await readFile(join(logger.directory, files[0]!), "utf8")) as RequestLogData;
 }
 
 test("本地存活检查不调用 Azure；模型接口需要 key 且只提供配置的模型", async (t) => {
@@ -192,7 +204,7 @@ test("在响应尚未完成时立即收到 SSE 首块，不缓冲完整回复", 
   const reader = response.body!.getReader();
   const firstChunk = await reader.read();
   assert.equal(new TextDecoder().decode(firstChunk.value), first);
-  assert.ok(ui.frames.some((message) => message.includes("收到服务器响应")));
+  assert.ok(ui.frames.some((message) => message.includes("Foundry服务器响应")));
   assert.equal(ui.stream.text, "");
   stream.enqueue(encoder.encode(last));
   stream.close();
@@ -207,7 +219,7 @@ test("在响应尚未完成时立即收到 SSE 首块，不缓冲完整回复", 
   assert.equal(Buffer.concat(tail).toString("utf8"), last);
   await flush();
   const responseSize = ((Buffer.byteLength(first) + Buffer.byteLength(last)) / 1024).toFixed(2);
-  assert.match(ui.stream.text, new RegExp(`响应大小：${responseSize}k`));
+  assert.ok(ui.stream.text.includes(`响应：${responseSize}k | `));
   await fileLogger.flush();
   const files = await readdir(fileLogger.directory);
   assert.equal(files.length, 1);
@@ -262,8 +274,12 @@ test("上游 401 后重新获取令牌且只重试一次", async (t) => {
 
 test("上游 429 状态、错误正文和限流头原样返回且不重试", async (t) => {
   let calls = 0;
+  const fileLogger = await createTestFileLogger(t);
+  const ui = createTestOutput();
   const result = { type: "error", error: { type: "rate_limit_error", message: "limited" } };
   const base = await startProxy(t, {
+    fileLogger,
+    output: ui.output,
     fetch: async () => {
       calls++;
       return Response.json(result, {
@@ -279,6 +295,18 @@ test("上游 429 状态、错误正文和限流头原样返回且不重试", asy
   assert.equal(response.headers.get("apim-request-id"), "trace-1");
   assert.deepEqual(await response.json(), result);
   assert.equal(calls, 1);
+  await flush();
+  await fileLogger.flush();
+  const files = await readdir(fileLogger.directory);
+  const log = JSON.parse(await readFile(join(fileLogger.directory, files[0]!), "utf8")) as RequestLogData;
+  const upstream = log.response as UpstreamErrorResponse;
+  assert.equal(upstream.statusCode, 429);
+  assert.equal(upstream.statusText, "Too Many Requests");
+  assert.equal(upstream.headers["retry-after"], "5");
+  assert.equal(upstream.headers["apim-request-id"], "trace-1");
+  assert.deepEqual(upstream.body, result);
+  assert.equal(log.proxyError, undefined);
+  assert.match(ui.stream.text, /原因：上游 HTTP 429：limited/);
 });
 
 test("无效 JSON、非对象、错误模型类型和未知路由均不调用上游", async (t) => {
@@ -309,19 +337,196 @@ test("超限请求可以收到 413，而不是连接被直接重置", async (t) 
 
 test("上游请求超时会被取消并返回 504", { timeout: 10_000 }, async (t) => {
   let cancelled = false;
+  const clock = createTestTimeouts();
+  const fileLogger = await createTestFileLogger(t);
+  let notifySent!: () => void;
+  const sent = new Promise<void>((resolve) => { notifySent = resolve; });
   const base = await startProxy(t, {
-    config: { requestTimeoutMs: 100 },
+    scheduleTimeout: clock.schedule,
+    fileLogger,
     fetch: async (_input, init) => new Promise<Response>((_resolve, reject) => {
+      notifySent();
       init!.signal!.addEventListener("abort", () => {
         cancelled = true;
         reject(new Error("模拟取消"));
       }, { once: true });
     }),
   });
-  const response = await post(base);
+  const pending = post(base);
+  await sent;
+  clock.advance(600_000);
+  const response = await pending;
   assert.equal(response.status, 504);
   await response.text();
   assert.equal(cancelled, true);
+  await flush();
+  await fileLogger.flush();
+  const files = await readdir(fileLogger.directory);
+  const log = JSON.parse(await readFile(join(fileLogger.directory, files[0]!), "utf8")) as RequestLogData;
+  assert.equal(log.response, null);
+  assert.equal(log.proxyError?.statusCode, 504);
+  assert.equal(log.proxyError?.error.code, "UPSTREAM_IDLE_TIMEOUT");
+  assert.equal(log.proxyError?.stage, "upstream-request");
+  assert.match(log.proxyError!.message, /连续 10 分钟/);
+  assert.equal(clock.pending, 0);
+});
+
+test("持续的上游字节让响应跨过十分钟总时长，完成后清理空闲任务", { timeout: 10_000 }, async (t) => {
+  const clock = createTestTimeouts();
+  const fileLogger = await createTestFileLogger(t);
+  let upstreamSignal!: AbortSignal;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const chunk = "event: ping\ndata: {}\n\n";
+  const base = await startProxy(t, {
+    scheduleTimeout: clock.schedule,
+    fileLogger,
+    fetch: async (_input, init) => {
+      upstreamSignal = init!.signal!;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+          controller.enqueue(encoder.encode(chunk));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const response = await post(base, { ...message, stream: true });
+  const reader = response.body!.getReader();
+  await reader.read();
+  for (let index = 0; index < 3; index++) {
+    clock.advance(6 * 60_000);
+    assert.equal(upstreamSignal.aborted, false);
+    stream.enqueue(encoder.encode(chunk));
+    assert.equal((await reader.read()).done, false);
+  }
+  stream.close();
+  assert.equal((await reader.read()).done, true);
+  const log = await loggedRequest(fileLogger);
+  assert.equal(log.response, chunk.repeat(4));
+  assert.equal(log.proxyError, undefined);
+  assert.equal(clock.pending, 0);
+});
+
+test("开始 SSE 后连续十分钟无新字节会中断，日志保留实际 HTTP 200、部分内容及超时原因", { timeout: 10_000 }, async (t) => {
+  const clock = createTestTimeouts();
+  const fileLogger = await createTestFileLogger(t);
+  const ui = createTestOutput();
+  const chunk = "event: ping\ndata: {}\n\n";
+  const base = await startProxy(t, {
+    scheduleTimeout: clock.schedule,
+    fileLogger,
+    output: ui.output,
+    fetch: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const response = await post(base, { ...message, stream: true });
+  const reader = response.body!.getReader();
+  await reader.read();
+  const pending = reader.read();
+  clock.advance(600_000);
+  await assert.rejects(pending);
+  const log = await loggedRequest(fileLogger);
+  assert.equal(log.response, chunk);
+  assert.equal(log.proxyError?.statusCode, 200);
+  assert.equal(log.proxyError?.responseStarted, true);
+  assert.equal(log.proxyError?.error.code, "UPSTREAM_IDLE_TIMEOUT");
+  assert.match(ui.stream.text, /消息代理已中断（HTTP 200）/);
+  assert.match(ui.stream.text, /原因：上游连续 10 分钟未返回新字节/);
+  assert.doesNotMatch(ui.stream.text, /成功完成/);
+  assert.equal(clock.pending, 0);
+});
+
+test("502 返回和文件日志保留底层连接错误，诊断不会泄露 API key 或 Bearer token", async (t) => {
+  const fileLogger = await createTestFileLogger(t);
+  const ui = createTestOutput();
+  const base = await startProxy(t, {
+    fileLogger,
+    output: ui.output,
+    fetch: async () => {
+      const cause = Object.assign(new Error(`Connect Timeout Error; key=${localKey}; Bearer fake-entra-token`), {
+        code: "UND_ERR_CONNECT_TIMEOUT",
+      });
+      throw new TypeError("fetch failed", { cause });
+    },
+  });
+  const response = await post(base);
+  assert.equal(response.status, 502);
+  const body = await response.text();
+  assert.match(body, /UND_ERR_CONNECT_TIMEOUT/);
+  assert.doesNotMatch(body, /fake-entra-token|test-local-key/);
+  const log = await loggedRequest(fileLogger);
+  assert.equal(log.response, null);
+  assert.equal(log.proxyError?.statusCode, 502);
+  assert.equal(log.proxyError?.stage, "upstream-request");
+  assert.equal(log.proxyError?.error.name, "TypeError");
+  assert.equal(log.proxyError?.error.cause?.code, "UND_ERR_CONNECT_TIMEOUT");
+  assert.match(ui.stream.text, /原因：.*UND_ERR_CONNECT_TIMEOUT/);
+  assert.doesNotMatch(JSON.stringify(log.proxyError), /fake-entra-token|test-local-key/);
+});
+
+test("上游流发生连接重置时保留底层原因，而不是误记为客户端主动取消", { timeout: 10_000 }, async (t) => {
+  const fileLogger = await createTestFileLogger(t);
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const base = await startProxy(t, {
+    fileLogger,
+    fetch: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+        controller.enqueue(new TextEncoder().encode("event: ping\ndata: {}\n\n"));
+      },
+    }), { headers: { "content-type": "text/event-stream" } }),
+  });
+  const response = await post(base, { ...message, stream: true });
+  const reader = response.body!.getReader();
+  await reader.read();
+  const pending = reader.read();
+  stream.error(new TypeError("terminated", { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) }));
+  await assert.rejects(pending);
+  const log = await loggedRequest(fileLogger);
+  assert.equal(log.proxyError?.error.cause?.code, "UND_ERR_SOCKET");
+  assert.notEqual(log.proxyError?.error.code, "CLIENT_DISCONNECTED");
+});
+
+test("真正的上游 502 保留状态与原始正文，不与代理连接异常混淆", async (t) => {
+  const fileLogger = await createTestFileLogger(t);
+  const base = await startProxy(t, {
+    fileLogger,
+    fetch: async () => new Response("upstream gateway unavailable", {
+      status: 502,
+      headers: { "content-type": "text/plain", "request-id": "gateway-trace" },
+    }),
+  });
+  const response = await post(base);
+  assert.equal(response.status, 502);
+  assert.equal(await response.text(), "upstream gateway unavailable");
+  const log = await loggedRequest(fileLogger);
+  const upstream = log.response as UpstreamErrorResponse;
+  assert.equal(upstream.statusCode, 502);
+  assert.equal(upstream.statusText, "Bad Gateway");
+  assert.equal(upstream.body, "upstream gateway unavailable");
+  assert.equal(upstream.headers["request-id"], "gateway-trace");
+  assert.equal(log.proxyError, undefined);
+});
+
+test("代理自身拒绝无效请求时也记录明确原因，不把本地错误伪装成上游响应", async (t) => {
+  const fileLogger = await createTestFileLogger(t);
+  const base = await startProxy(t, {
+    fileLogger,
+    fetch: async () => { throw new Error("不应调用上游"); },
+  });
+  const response = await fetch(`${base}/v1/messages`, { method: "POST", headers, body: "{" });
+  assert.equal(response.status, 400);
+  await response.text();
+  const log = await loggedRequest(fileLogger);
+  assert.equal(log.request, "{");
+  assert.equal(log.response, null);
+  assert.equal(log.proxyError?.statusCode, 400);
+  assert.equal(log.proxyError?.stage, "request");
+  assert.match(log.proxyError!.message, /有效的 JSON/);
 });
 
 test("Azure 认证失败返回安全诊断；上游重定向不会跟随", async (t) => {
@@ -333,7 +538,9 @@ test("Azure 认证失败返回安全诊断；上游重定向不会跟随", async
   assert.match(await denied.text(), /浏览器登录/);
 
   let calls = 0;
+  const fileLogger = await createTestFileLogger(t);
   const redirectBase = await startProxy(t, {
+    fileLogger,
     fetch: async () => {
       calls++;
       return new Response(null, { status: 307, headers: { location: "https://must-not-follow.invalid" } });
@@ -343,6 +550,10 @@ test("Azure 认证失败返回安全诊断；上游重定向不会跟随", async
   assert.equal(response.status, 502);
   assert.match(await response.text(), /重定向/);
   assert.equal(calls, 1);
+  const log = await loggedRequest(fileLogger);
+  assert.equal((log.response as UpstreamErrorResponse).statusCode, 307);
+  assert.equal(log.proxyError?.statusCode, 502);
+  assert.match(log.proxyError!.message, /重定向/);
 });
 
 test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小只保留一条汇总", async (t) => {
@@ -368,14 +579,15 @@ test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小�
   await sent;
   const requestSize = (Buffer.byteLength(rawBody) / 1024).toFixed(2);
   assert.ok(ui.frames.some((line) => line.includes("收到本地客户端请求")));
-  assert.match(ui.frames.at(-1)!, new RegExp(`已转发请求至服务器（${requestSize}k），请求effort值：medium，等待响应中`));
+  assert.ok(ui.frames.at(-1)!.includes(`已转发请求：${requestSize}k | medium effort`));
+  assert.match(ui.frames.at(-1)!, /已用：\d+\.\ds，等待 Foundry 响应/);
   assert.equal(ui.stream.text, "");
   complete(Response.json(result));
   const response = await pending;
   await response.text();
   await flush();
   const responseSize = (Buffer.byteLength(JSON.stringify(result)) / 1024).toFixed(2);
-  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求effort值：medium，请求大小：${requestSize}k，响应大小：${responseSize}k，总用时：\\d+\\.\\ds`));
+  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求：${requestSize}k \\| medium effort，响应：${responseSize}k \\| \\d+\\.\\ds`));
   assert.equal(ui.stream.text.trim().split("\n").length, 1);
   assert.doesNotMatch(ui.stream.text, /[0-9a-f]{8}-[0-9a-f-]{27,}/i);
 });

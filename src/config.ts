@@ -7,7 +7,6 @@ export interface Config {
   foundryBaseUrl: string;
   defaultModel: string;
   azureTenantId: string;
-  requestTimeoutMs: number;
   maxRequestBodyBytes: number;
 }
 
@@ -83,7 +82,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     foundryBaseUrl: normalizeEndpoint(endpoint),
     defaultModel: env.DEFAULT_MODEL?.trim() || "claude-opus-5-5",
     azureTenantId,
-    requestTimeoutMs: readInteger(env, "REQUEST_TIMEOUT_MS", 600_000, 1_000, 2_147_483_647),
     maxRequestBodyBytes: readInteger(env, "MAX_REQUEST_BODY_MB", 32, 1, 256) * 1024 * 1024,
   };
 }

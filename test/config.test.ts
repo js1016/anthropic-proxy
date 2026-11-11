@@ -35,7 +35,6 @@ test("拒绝缺失的本地凭据、对外监听以及无效的数值配置", ()
   for (const port of ["0", "65536", "8787abc", "8e3", "1.5"]) {
     assert.throws(() => readConfig({ ...baseEnv, PORT: port }), /PORT/);
   }
-  assert.throws(() => readConfig({ ...baseEnv, REQUEST_TIMEOUT_MS: "999" }), /REQUEST_TIMEOUT_MS/);
   assert.throws(() => readConfig({ ...baseEnv, MAX_REQUEST_BODY_MB: "257" }), /MAX_REQUEST_BODY_MB/);
 });
 

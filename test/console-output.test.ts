@@ -8,23 +8,54 @@ test("请求状态在同一动态区域变化，每 100ms 更新等待秒数，�
   let now = new Date(2026, 10, 10, 14, 3, 2).getTime();
   const ui = createTestOutput({ now: () => now });
   const progress = ui.output.startRequest(829, true);
-  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - 收到本地客户端请求（0.81k），请求effort值：待解析，将转发至服务器。");
+  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - | 收到本地客户端请求：0.81k | 待解析 effort，已用：0.0s，准备转发至 Foundry。");
   progress.received("max");
-  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - 收到本地客户端请求（0.81k），请求effort值：max，将转发至服务器。");
+  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - | 收到本地客户端请求：0.81k | max effort，已用：0.0s，准备转发至 Foundry。");
   progress.forwarded();
   assert.equal(ui.interval, 100);
   now += 100;
   ui.tick();
-  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - 已转发请求至服务器（0.81k），请求effort值：max，等待响应中（0.1s）...");
+  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:02 - / 已转发请求：0.81k | max effort，已用：0.1s，等待 Foundry 响应。");
   now += 2900;
   progress.responseReceived();
   progress.addResponseBytes(1382);
-  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:05 - 收到服务器响应（1.35k），请求effort值：max，将转发至客户端。");
+  assert.equal(ui.frames.at(-1), "2026-11-10 14:03:05 - | Foundry服务器响应：1.35k | 3.0s，流式转发至客户端。");
   now += 300;
   progress.finish(200, false);
-  assert.equal(ui.stream.text, "2026-11-10 14:03:05 - 成功完成消息代理，请求effort值：max，请求大小：0.81k，响应大小：1.35k，总用时：3.3s\n");
+  assert.equal(ui.stream.text, "2026-11-10 14:03:05 - 成功完成消息代理，请求：0.81k | max effort，响应：1.35k | 3.3s\n");
   assert.equal(ui.refreshing, false);
   assert.ok(ui.clears > 0);
+});
+
+test("响应阶段的动画、累计字节和总耗时每 100ms 更新，不再显示请求信息", () => {
+  let now = new Date(2026, 10, 11, 10, 25, 57).getTime();
+  const ui = createTestOutput({ now: () => now });
+  const progress = ui.output.startRequest(2048);
+  progress.received("max");
+  progress.forwarded();
+  now += 1000;
+  progress.responseReceived();
+  progress.addResponseBytes(1024);
+  assert.equal(ui.frames.at(-1), "2026-11-11 10:25:58 - | Foundry服务器响应：1.00k | 1.0s，流式转发至客户端。");
+  now += 100;
+  ui.tick();
+  assert.match(ui.frames.at(-1)!, /\/ Foundry服务器响应：1\.00k \| 1\.1s/);
+  progress.addResponseBytes(2048);
+  now += 100;
+  ui.tick();
+  assert.match(ui.frames.at(-1)!, /- Foundry服务器响应：3\.00k \| 1\.2s/);
+  now += 100;
+  ui.tick();
+  assert.ok(ui.frames.at(-1)!.includes("\\ Foundry服务器响应：3.00k | 1.3s"));
+  now += 100;
+  ui.tick();
+  assert.ok(ui.frames.at(-1)!.includes("| Foundry服务器响应：3.00k | 1.4s"));
+  const responseFrames = ui.frames.filter((frame) => frame.includes("Foundry服务器响应"));
+  assert.ok(responseFrames.every((frame) => !frame.includes("effort") && !frame.includes("请求")));
+  progress.finish(200, false);
+  assert.equal(ui.refreshing, false);
+  assert.equal(ui.stream.text.trim().split("\n").length, 1);
+  assert.doesNotMatch(ui.stream.text, / - [|/\\-] /);
 });
 
 test("并发请求分别保留动态状态，插入认证日志不会丢失其他请求", () => {
@@ -41,19 +72,18 @@ test("并发请求分别保留动态状态，插入认证日志不会丢失其�
   ui.tick();
   assert.equal(ui.frames.at(-1)?.split("\n").length, 2);
   second.finish(200, false);
-  assert.match(ui.frames.at(-1)!, /请求至服务器（1.00k）/);
-  assert.match(ui.frames.at(-1)!, /请求effort值：medium/);
-  assert.doesNotMatch(ui.frames.at(-1)!, /请求effort值：max/);
+  assert.match(ui.frames.at(-1)!, /已转发请求：1.00k \| medium effort/);
+  assert.doesNotMatch(ui.frames.at(-1)!, /max effort/);
   assert.doesNotMatch(ui.frames.at(-1)!, /2.00k/);
   ui.output.log("[认证] 令牌续期成功。");
   ui.output.error("服务错误诊断");
-  assert.match(ui.frames.at(-1)!, /等待响应中（0.2s）/);
+  assert.match(ui.frames.at(-1)!, /已用：0.2s，等待 Foundry 响应/);
   assert.equal(errors.text, "2026-11-10 14:03:02 - 服务错误诊断\n");
   assert.doesNotMatch(ui.stream.text, /服务错误诊断/);
   first.finish(200, false);
   assert.equal(ui.stream.text.match(/成功完成消息代理/g)?.length, 2);
-  assert.equal(ui.stream.text.match(/请求effort值：max/g)?.length, 1);
-  assert.equal(ui.stream.text.match(/请求effort值：medium/g)?.length, 1);
+  assert.equal(ui.stream.text.match(/\| max effort/g)?.length, 1);
+  assert.equal(ui.stream.text.match(/\| medium effort/g)?.length, 1);
   assert.equal(ui.stream.text.match(/\[认证\]/g)?.length, 1);
   assert.equal(ui.refreshing, false);
 });
@@ -71,22 +101,28 @@ test("重定向输出只写最终一行，不包含进度帧、光标控制码�
   assert.equal(ui.frames.length, 0);
   assert.equal(ui.refreshing, false);
   assert.equal(ui.stream.text.trim().split("\n").length, 1);
-  assert.match(ui.stream.text, /请求大小：1.00k，响应大小：2.00k/);
-  assert.match(ui.stream.text, /请求effort值：未指定/);
+  assert.match(ui.stream.text, /请求：1.00k \| 未指定 effort，响应：2.00k \|/);
   assert.doesNotMatch(ui.stream.text, /\u001b/);
 });
 
-test("错误和中断不显示成功，完成后停止终端刷新", () => {
-  const ui = createTestOutput();
-  const failed = ui.output.startRequest();
+test("错误和中断统一显示请求、响应、耗时、状态和原因，完成后停止刷新", () => {
+  let now = new Date(2026, 10, 11, 10, 10, 23).getTime();
+  const ui = createTestOutput({ now: () => now });
+  const failed = ui.output.startRequest(1024);
+  failed.received("max");
   failed.forwarded();
+  failed.addResponseBytes(512);
+  failed.fail("上游 HTTP 429：limited");
+  now += 2500;
   failed.finish(429, false);
   const aborted = ui.output.startRequest(0, true);
   aborted.forwarded();
+  aborted.fail("客户端已断开连接");
+  now += 500;
   aborted.finish(undefined, true);
-  assert.match(ui.stream.text, /消息代理失败（HTTP 429）/);
-  assert.match(ui.stream.text, /消息代理已中断/);
-  assert.match(ui.stream.text, /请求effort值：未解析/);
+  assert.equal(ui.stream.text,
+    "2026-11-11 10:10:25 - 消息代理失败（HTTP 429），请求：1.00k | max effort，响应：0.50k | 2.5s，原因：上游 HTTP 429：limited\n" +
+    "2026-11-11 10:10:26 - 消息代理已中断，请求：0.00k | 未解析 effort，响应：0.00k | 0.5s，原因：客户端已断开连接\n");
   assert.doesNotMatch(ui.stream.text, /成功完成/);
   assert.equal(ui.refreshing, false);
 });
@@ -102,9 +138,30 @@ test("显式 null 与异常 effort 安全显示，不把任意字段正文写入
     progress.received(value);
     progress.forwarded();
     progress.finish(400, false);
-    assert.ok(ui.stream.text.includes(`请求effort值：${expected}`));
+    assert.ok(ui.stream.text.includes(`| ${expected} effort`));
     assert.doesNotMatch(ui.stream.text, /private-value|\u001b/);
   }
+});
+
+test("前三阶段使用统一亮蓝色，成功用绿色，失败及中断用红色并显示原因", () => {
+  const ui = createTestOutput({ colors: true });
+  const successful = ui.output.startRequest();
+  successful.received("max");
+  successful.forwarded();
+  successful.responseReceived();
+  assert.ok(ui.frames.every((frame) => frame.startsWith("\u001b[94m") && !frame.includes("\u001b[35m")));
+  successful.finish(200, false);
+  assert.match(ui.stream.text, /\u001b\[32m.*成功完成消息代理/);
+  const failed = ui.output.startRequest();
+  failed.fail("连接超时：UND_ERR_CONNECT_TIMEOUT");
+  failed.finish(502, false);
+  const interrupted = ui.output.startRequest();
+  interrupted.fail("上游连续 10 分钟未返回新字节");
+  interrupted.finish(200, true);
+  assert.match(ui.stream.text, /\u001b\[31m.*消息代理失败/);
+  assert.match(ui.stream.text, /\u001b\[31m.*消息代理已中断/);
+  assert.match(ui.stream.text, /原因：连接超时：UND_ERR_CONNECT_TIMEOUT/);
+  assert.doesNotMatch(ui.stream.text, /\u001b\[33m/);
 });
 
 test("真实终端渲染器使用覆盖控制序列，最终汇总清理动态区域", () => {

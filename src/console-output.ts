@@ -31,9 +31,11 @@ interface RequestState {
   requestBytes: number;
   responseBytes: number;
   requestEffort: string;
+  failureReason?: string;
 }
 
 const effortValues = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const loadingFrames = ["|", "/", "-", "\\"];
 
 function formatEffort(value: unknown): string {
   if (value === undefined) {
@@ -49,15 +51,26 @@ function size(bytes: number): string {
   return `${(bytes / 1024).toFixed(2)}k`;
 }
 
+function elapsed(state: RequestState, now: number): string {
+  return `${(Math.max(0, now - state.started) / 1000).toFixed(1)}s`;
+}
+
+function requestDetails(state: RequestState, finished = false): string {
+  const effort = finished && state.requestEffort === "待解析" ? "未解析" : state.requestEffort;
+  return `${size(state.requestBytes)} | ${effort} effort`;
+}
+
 function currentLine(state: RequestState, now: number): string {
-  const effort = `请求effort值：${state.requestEffort}`;
+  const phaseStarted = state.stage === "response" ? state.changed : state.sent ?? state.started;
+  const loading = loadingFrames[Math.floor(Math.max(0, now - phaseStarted) / 100) % loadingFrames.length];
+  const duration = elapsed(state, now);
   if (state.stage === "received") {
-    return `${formatTimestamp(state.started)} - 收到本地客户端请求（${size(state.requestBytes)}），${effort}，将转发至服务器。`;
+    return `${formatTimestamp(state.started)} - ${loading} 收到本地客户端请求：${requestDetails(state)}，已用：${duration}，准备转发至 Foundry。`;
   }
   if (state.stage === "waiting") {
-    return `${formatTimestamp(state.started)} - 已转发请求至服务器（${size(state.requestBytes)}），${effort}，等待响应中（${((now - state.sent!) / 1000).toFixed(1)}s）...`;
+    return `${formatTimestamp(state.started)} - ${loading} 已转发请求：${requestDetails(state)}，已用：${duration}，等待 Foundry 响应。`;
   }
-  return `${formatTimestamp(state.changed)} - 收到服务器响应（${size(state.responseBytes)}），${effort}，将转发至客户端。`;
+  return `${formatTimestamp(state.changed)} - ${loading} Foundry服务器响应：${size(state.responseBytes)} | ${duration}，流式转发至客户端。`;
 }
 
 export class ConsoleOutput {
@@ -125,11 +138,13 @@ export class ConsoleOutput {
       : text;
   }
 
-  private formatLine(message: string, color: Parameters<typeof styleText>[0], stream: NodeJS.WritableStream): string {
+  private formatLine(message: string, color: Parameters<typeof styleText>[0], stream: NodeJS.WritableStream, dimTimestamp = true): string {
     const line = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - /.test(message)
       ? message
       : `${formatTimestamp(this.now())} - ${message}`;
-    return this.paint("dim", line.slice(0, 22), stream) + this.paint(color, line.slice(22), stream);
+    return dimTimestamp
+      ? this.paint("dim", line.slice(0, 22), stream) + this.paint(color, line.slice(22), stream)
+      : this.paint(color, line, stream);
   }
 
   private writePermanent(message: string, stream: NodeJS.WritableStream): void {
@@ -168,12 +183,12 @@ export class ConsoleOutput {
       }
       const result = aborted
         ? `消息代理已中断${status === undefined ? "" : `（HTTP ${status}）`}`
-        : status !== undefined && status >= 200 && status < 300
+        : status === 200 && !state.failureReason
           ? state.sent === undefined ? "成功完成本地请求" : "成功完成消息代理"
           : `消息代理失败（HTTP ${status ?? "未知"}）`;
-      const effort = state.requestEffort === "待解析" ? "未解析" : state.requestEffort;
-      const message = `${formatTimestamp(this.now())} - ${result}，请求effort值：${effort}，请求大小：${size(state.requestBytes)}，响应大小：${size(state.responseBytes)}，总用时：${((this.now() - state.started) / 1000).toFixed(1)}s`;
-      this.writePermanent(this.formatLine(message, aborted ? "yellow" : result.startsWith("成功") ? "green" : "red", this.stream), this.stream);
+      const finishedAt = this.now();
+      const message = `${formatTimestamp(finishedAt)} - ${result}，请求：${requestDetails(state, true)}，响应：${size(state.responseBytes)} | ${elapsed(state, finishedAt)}${state.failureReason ? `，原因：${state.failureReason}` : ""}`;
+      this.writePermanent(this.formatLine(message, result.startsWith("成功") ? "green" : "red", this.stream, false), this.stream);
     });
   }
 
@@ -190,7 +205,7 @@ export class ConsoleOutput {
     if (this.stream.isTTY && this.active.size > 0) {
       const now = this.now();
       this.renderer([...this.active.values()].map((state) =>
-        this.formatLine(currentLine(state, now), state.stage === "response" ? "magenta" : "cyan", this.stream),
+        this.formatLine(currentLine(state, now), "blueBright", this.stream, false),
       ).join("\n"));
     }
   }
@@ -211,6 +226,10 @@ export class RequestProgress {
   received(effort?: unknown): void {
     this.state.requestEffort = formatEffort(effort);
     this.render();
+  }
+
+  fail(reason: string): void {
+    this.state.failureReason = reason;
   }
 
   forwarded(): void {
