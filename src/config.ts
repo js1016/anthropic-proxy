@@ -1,4 +1,5 @@
 import { loadEnvFile } from "node:process";
+import type { ApiKind } from "./model-preferences.js";
 
 export interface Config {
   host: string;
@@ -6,6 +7,8 @@ export interface Config {
   localApiKey: string;
   foundryBaseUrl: string;
   defaultModel: string;
+  // 未设置 FOUNDRY_OPENAI_ENDPOINT 时不启用 GPT（OpenAI Responses）代理。
+  openai?: { baseUrl: string; model: string };
   azureTenantId: string;
   maxRequestBodyBytes: number;
 }
@@ -38,23 +41,24 @@ function readInteger(
   return value;
 }
 
-function normalizeEndpoint(endpoint: string): string {
+function normalizeEndpoint(name: string, endpoint: string, api: ApiKind): string {
   let url: URL;
   try {
     url = new URL(endpoint);
   } catch {
-    throw new Error("FOUNDRY_ENDPOINT 必须是有效的 HTTPS 地址。");
+    throw new Error(`${name} 必须是有效的 HTTPS 地址。`);
   }
 
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new Error("FOUNDRY_ENDPOINT 必须使用 HTTPS，且不能包含凭据、查询参数或片段。");
+    throw new Error(`${name} 必须使用 HTTPS，且不能包含凭据、查询参数或片段。`);
   }
 
   const path = url.pathname.replace(/\/+$/, "");
-  if (!/^\/anthropic(?:\/v1(?:\/messages)?)?$/.test(path)) {
-    throw new Error("FOUNDRY_ENDPOINT 路径必须是 /anthropic、/anthropic/v1 或 /anthropic/v1/messages。");
+  const operation = api === "anthropic" ? "messages" : "responses";
+  if (!new RegExp(`^/${api}(?:/v1(?:/${operation})?)?$`).test(path)) {
+    throw new Error(`${name} 路径必须是 /${api}、/${api}/v1 或 /${api}/v1/${operation}。`);
   }
-  return `${url.origin}/anthropic`;
+  return `${url.origin}/${api}`;
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -74,13 +78,18 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (!azureTenantId || !/^[a-zA-Z0-9.-]+$/.test(azureTenantId)) {
     throw new Error("请设置有效的 AZURE_TENANT_ID，以便通过浏览器在指定租户中登录。");
   }
+  const openaiEndpoint = env.FOUNDRY_OPENAI_ENDPOINT?.trim();
 
   return {
     host,
     port: readInteger(env, "PORT", 8787, 1, 65535),
     localApiKey,
-    foundryBaseUrl: normalizeEndpoint(endpoint),
+    foundryBaseUrl: normalizeEndpoint("FOUNDRY_ENDPOINT", endpoint, "anthropic"),
     defaultModel: env.DEFAULT_MODEL?.trim() || "claude-opus-5-5",
+    openai: openaiEndpoint ? {
+      baseUrl: normalizeEndpoint("FOUNDRY_OPENAI_ENDPOINT", openaiEndpoint, "openai"),
+      model: env.OPENAI_MODEL?.trim() || "gpt-6.3-astra",
+    } : undefined,
     azureTenantId,
     maxRequestBodyBytes: readInteger(env, "MAX_REQUEST_BODY_MB", 32, 1, 256) * 1024 * 1024,
   };

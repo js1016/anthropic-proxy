@@ -579,7 +579,7 @@ test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小�
   await sent;
   const requestSize = (Buffer.byteLength(rawBody) / 1024).toFixed(2);
   assert.ok(ui.frames.some((line) => line.includes("收到本地客户端请求")));
-  assert.ok(ui.frames.at(-1)!.includes(`已转发请求：${requestSize}k | medium effort`));
+  assert.ok(ui.frames.at(-1)!.includes(`已转发请求：claude-opus-5-5 | ${requestSize}k | medium effort`));
   assert.match(ui.frames.at(-1)!, /已用：\d+\.\ds，等待 Foundry 响应/);
   assert.equal(ui.stream.text, "");
   complete(Response.json(result));
@@ -587,7 +587,7 @@ test("请求发出后立即显示等待，完成时按实际 UTF-8 body 大小�
   await response.text();
   await flush();
   const responseSize = (Buffer.byteLength(JSON.stringify(result)) / 1024).toFixed(2);
-  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求：${requestSize}k \\| medium effort，响应：${responseSize}k \\| \\d+\\.\\ds`));
+  assert.match(ui.stream.text, new RegExp(`成功完成消息代理，请求：claude-opus-5-5 \\| ${requestSize}k \\| medium effort，响应：${responseSize}k \\| \\d+\\.\\ds`));
   assert.equal(ui.stream.text.trim().split("\n").length, 1);
   assert.doesNotMatch(ui.stream.text, /[0-9a-f]{8}-[0-9a-f-]{27,}/i);
 });
@@ -633,4 +633,103 @@ test("转发前日志已保存客户端原始 JSON，完成后补齐上游 JSON�
   await (await fetch(`${base}/v1/models`, { headers })).text();
   await fileLogger.flush();
   assert.equal((await readdir(fileLogger.directory)).length, 1);
+});
+
+const gpt = { baseUrl: "https://example.services.ai.azure.com/openai", model: "gpt-6.3-astra" };
+
+test("GPT 请求转发到 Foundry Responses API：替换认证头、不附加 Anthropic 头，未提供模型时使用 GPT 部署", async (t) => {
+  const ui = createTestOutput();
+  const payload = { input: "OK", reasoning: { effort: "xhigh" }, store: false };
+  const result = { id: "resp_1", object: "response", output: [] };
+  const base = await startProxy(t, {
+    output: ui.output,
+    config: { openai: gpt },
+    fetch: async (input, init) => {
+      assert.equal(String(input), "https://example.services.ai.azure.com/openai/v1/responses");
+      const actual = new Headers(init?.headers);
+      assert.equal(actual.get("authorization"), "Bearer fake-entra-token");
+      assert.equal(actual.get("anthropic-version"), null);
+      assert.equal(actual.get("anthropic-beta"), null);
+      assert.equal(actual.get("x-api-key"), null);
+      assert.equal(actual.get("api-key"), null);
+      assert.equal(init?.redirect, "manual");
+      assert.deepEqual(JSON.parse(init?.body as string), { ...payload, model: "gpt-6.3-astra" });
+      return Response.json(result, { headers: { "x-request-id": "upstream-request", "x-ratelimit-remaining-tokens": "100" } });
+    },
+  });
+  const response = await fetch(`${base}/openai/v1/responses`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${localKey}`, "content-type": "application/json", "anthropic-beta": "must-not-forward" },
+    body: JSON.stringify(payload),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-request-id"), "upstream-request");
+  assert.equal(response.headers.get("x-ratelimit-remaining-tokens"), "100");
+  assert.deepEqual(await response.json(), result);
+  await flush();
+  assert.match(ui.stream.text, /成功完成消息代理，请求：gpt-6\.3-astra \| \d+\.\d{2}k \| xhigh effort/);
+});
+
+test("GPT 流式响应立即转发首块，并保留客户端指定的部署名", { timeout: 10_000 }, async (t) => {
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const encoder = new TextEncoder();
+  const first = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"你"}\n\n';
+  const last = 'event: response.completed\ndata: {"type":"response.completed"}\n\n';
+  const base = await startProxy(t, {
+    config: { openai: gpt },
+    fetch: async (_input, init) => {
+      assert.equal(JSON.parse(init?.body as string).model, "other-gpt-deployment");
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+          controller.enqueue(encoder.encode(first));
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  const response = await fetch(`${base}/openai/v1/responses`, {
+    method: "POST", headers, body: JSON.stringify({ model: "other-gpt-deployment", input: "OK", stream: true }), signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(response.headers.get("x-accel-buffering"), "no");
+  const reader = response.body!.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), first);
+  stream.enqueue(encoder.encode(last));
+  stream.close();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), last);
+  assert.equal((await reader.read()).done, true);
+});
+
+test("GPT 路由使用 OpenAI 错误格式；未启用或接口不存在时不调用上游，Claude 路由不受影响", async (t) => {
+  const forbidden = {
+    tokenProvider: { getToken: async (): Promise<string> => { throw new Error("不应获取令牌"); }, invalidate: () => {} },
+    fetch: async (): Promise<Response> => { throw new Error("不应调用上游"); },
+  };
+  const disabled = await startProxy(t, forbidden);
+  const missing = await fetch(`${disabled}/openai/v1/responses`, { method: "POST", headers, body: JSON.stringify({ input: "OK" }) });
+  assert.equal(missing.status, 404);
+  const missingBody = await missing.json() as { type?: string; error: { message: string } };
+  assert.equal(missingBody.type, undefined);
+  assert.match(missingBody.error.message, /FOUNDRY_OPENAI_ENDPOINT/);
+
+  const base = await startProxy(t, { ...forbidden, config: { openai: gpt } });
+  const denied = await fetch(`${base}/openai/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer wrong-key" },
+    body: JSON.stringify({ input: "OK" }),
+  });
+  assert.equal(denied.status, 401);
+  assert.deepEqual(await denied.json(), {
+    error: { message: "本地 API key 无效，请与 LOCAL_API_KEY 保持一致。", type: "authentication_error", param: null, code: null },
+  });
+  for (const path of ["/openai/v1/chat/completions", "/openai/v1/models", "/openai/v1/messages"]) {
+    const response = await fetch(`${base}${path}`, { method: "POST", headers, body: "{}" });
+    assert.equal(response.status, 404);
+    assert.match((await response.json() as { error: { message: string } }).error.message, /\/openai\/v1\/responses/);
+  }
+  const wrongMethod = await fetch(`${base}/openai/v1/responses`, { headers });
+  assert.equal(wrongMethod.status, 405);
+  await wrongMethod.text();
+  const claudeRoute = await fetch(`${base}/v1/responses`, { method: "POST", headers, body: "{}" });
+  assert.equal(claudeRoute.status, 404);
+  assert.equal((await claudeRoute.json() as { type: string }).type, "error");
 });

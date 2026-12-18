@@ -183,13 +183,24 @@ test("启动信息集中在分隔区内，颜色只用于终端，不泄露本�
   const output = new ConsoleOutput({ stream, colors: true });
   output.startup({
     localUrl: "http://127.0.0.1:8787",
-    model: "test-deployment",
-    upstream: "https://example.invalid/anthropic/v1/messages",
     logDirectory: "C:\\example\\logs\\20261110-15-14-03",
-    copilot: {
-      configPath: "C:\\Users\\example\\.copilot\\providers.json",
-      command: "copilot --model 'anthropic-proxy/test-deployment' --context long_context --reasoning-effort max",
-    },
+    copilotConfigPath: "C:\\Users\\example\\.copilot\\providers.json",
+    models: [
+      {
+        api: "anthropic",
+        baseUrl: "http://127.0.0.1:8787",
+        deployment: "test-deployment",
+        upstream: "https://example.invalid/anthropic/v1/messages",
+        command: "copilot --model 'anthropic-proxy/test-deployment' --context long_context --reasoning-effort max",
+      },
+      {
+        api: "openai",
+        baseUrl: "http://127.0.0.1:8787/openai/v1",
+        deployment: "test-gpt",
+        upstream: "https://example.invalid/openai/v1/responses",
+        command: "copilot --model 'openai-proxy/test-gpt' --context long_context --reasoning-effort max",
+      },
+    ],
   });
   output.log("[认证] 浏览器登录成功。");
   const plain = stripVTControlCharacters(stream.text);
@@ -198,21 +209,55 @@ test("启动信息集中在分隔区内，颜色只用于终端，不泄露本�
   assert.match(plain, /─{20,}/);
   assert.match(plain, /文件日志.*已开启/);
   assert.match(plain, /本地密钥.*LOCAL_API_KEY/);
-  const appLines = plain.split("\n").filter((line) => line.includes("App 配置"));
-  assert.equal(appLines.length, 1);
-  assert.match(appLines[0]!, /Prompt=1000000.*Output=64000.*Effort=max（会话选择）.*Image=On/);
   assert.match(plain, /CLI 配置.*providers\.json/);
+  const appLines = plain.split("\n").filter((line) => line.includes("App 配置"));
+  assert.equal(appLines.length, 2);
+  assert.match(appLines[0]!, /Prompt=1000000.*Output=64000.*Effort=max（会话选择）.*Image=On/);
+  assert.match(appLines[1]!, /Prompt=922000.*Output=128000.*Effort=max（会话选择）.*Image=On/);
+  assert.match(plain, /Provider {2}Anthropic · http:\/\/127\.0\.0\.1:8787\n/);
+  assert.match(plain, /Provider {2}OpenAI（Responses API） · http:\/\/127\.0\.0\.1:8787\/openai\/v1\n/);
+  assert.match(plain, /上游地址.*\/openai\/v1\/responses/);
   assert.match(plain, /CLI 启动.*copilot --model 'anthropic-proxy\/test-deployment' --context long_context --reasoning-effort max/);
+  assert.match(plain, /CLI 启动.*copilot --model 'openai-proxy\/test-gpt' --context long_context --reasoning-effort max/);
+  assert.doesNotMatch(plain, /GPT 代理/);
   assert.match(plain, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} - \[认证\]/);
   output.dispose();
 
   const redirected = new MemoryStream(false);
   const plainOutput = new ConsoleOutput({ stream: redirected, colors: true });
-  plainOutput.startup({ localUrl: "http://127.0.0.1:8787", model: "test", upstream: "https://example.invalid" });
+  plainOutput.startup({
+    localUrl: "http://127.0.0.1:8787",
+    models: [{ api: "anthropic", baseUrl: "http://127.0.0.1:8787", deployment: "test", upstream: "https://example.invalid" }],
+  });
   assert.doesNotMatch(redirected.text, /\u001b/);
   assert.match(redirected.text, /文件日志.*未开启/);
   assert.match(redirected.text, /App 配置.*Prompt=1000000.*Effort=max（会话选择）/);
-  assert.doesNotMatch(redirected.text, /CLI 启动/);
+  assert.match(redirected.text, /GPT 代理.*未启用.*FOUNDRY_OPENAI_ENDPOINT/);
+  assert.doesNotMatch(redirected.text, /CLI (?:配置|启动)/);
+});
+
+test("请求行显示客户端请求的模型以区分 Claude 与 GPT，模型名中的控制字符不会写入终端", () => {
+  let now = new Date(2026, 11, 18, 9, 30, 0).getTime();
+  const ui = createTestOutput({ now: () => now });
+  const progress = ui.output.startRequest(1024, true);
+  progress.received("xhigh", "gpt-6.3-astra");
+  assert.equal(ui.frames.at(-1), "2026-12-18 09:30:00 - | 收到本地客户端请求：gpt-6.3-astra | 1.00k | xhigh effort，已用：0.0s，准备转发至 Foundry。");
+  progress.forwarded();
+  now += 1500;
+  progress.finish(200, false);
+  assert.equal(ui.stream.text, "2026-12-18 09:30:01 - 成功完成消息代理，请求：gpt-6.3-astra | 1.00k | xhigh effort，响应：0.00k | 1.5s\n");
+
+  const unsafe = createTestOutput();
+  const injected = unsafe.output.startRequest(0, true);
+  injected.received("max", "evil\u001b[31m\nmodel");
+  injected.finish(400, false);
+  assert.doesNotMatch(unsafe.stream.text, /\u001b|evil\n/);
+  assert.match(unsafe.stream.text, /请求：evilmodel \| 0\.00k \| max effort/);
+  const unnamed = createTestOutput();
+  const withoutModel = unnamed.output.startRequest(0, true);
+  withoutModel.received("max", 42);
+  withoutModel.finish(400, false);
+  assert.match(unnamed.stream.text, /请求：0\.00k \| max effort/);
 });
 
 test("NO_COLOR 可以关闭终端颜色，仍保留可读文字", () => {

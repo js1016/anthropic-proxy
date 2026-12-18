@@ -44,12 +44,28 @@ async function main(): Promise<void> {
   }
 
   const host = config.host.includes(":") ? `[${config.host}]` : config.host;
+  const localUrl = `http://${host}:${config.port}`;
+  const commands = copilot.status === "configured" ? copilot.commands : {};
   consoleOutput.startup({
-    localUrl: `http://${host}:${config.port}`,
-    model: config.defaultModel,
-    upstream: `${config.foundryBaseUrl}/v1/messages`,
+    localUrl,
     logDirectory: fileLogger?.directory,
-    copilot: copilot.status === "configured" ? copilot : undefined,
+    copilotConfigPath: copilot.status === "configured" ? copilot.configPath : undefined,
+    models: [
+      {
+        api: "anthropic",
+        baseUrl: localUrl,
+        deployment: config.defaultModel,
+        upstream: `${config.foundryBaseUrl}/v1/messages`,
+        command: commands.anthropic,
+      },
+      ...(config.openai ? [{
+        api: "openai" as const,
+        baseUrl: `${localUrl}/openai/v1`,
+        deployment: config.openai.model,
+        upstream: `${config.openai.baseUrl}/v1/responses`,
+        command: commands.openai,
+      }] : []),
+    ],
   });
 
   let stopping = false;

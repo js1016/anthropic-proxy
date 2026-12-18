@@ -7,6 +7,7 @@ import { consoleOutput, type ConsoleOutput, type RequestProgress } from "./conso
 import type { FileLogger, RequestFileLog, UpstreamResponseInfo } from "./file-logger.js";
 import { describeError, errorSummary, redactDiagnostic, upstreamErrorReason, type ProxyErrorRecord } from "./error-diagnostics.js";
 import { createIdleTimeout, upstreamIdleTimeoutMs, UpstreamIdleTimeoutError, type TimeoutScheduler } from "./idle-timeout.js";
+import type { ApiKind } from "./model-preferences.js";
 import { AzureAuthenticationError, type TokenProvider } from "./token-provider.js";
 import { createUpstreamClient } from "./upstream-client.js";
 
@@ -48,12 +49,10 @@ function sendJson(response: ServerResponse, status: number, body: unknown): numb
   return Buffer.byteLength(encoded);
 }
 
-function sendError(response: ServerResponse, status: number, type: string, message: string, requestId: string): number {
-  return sendJson(response, status, {
-    type: "error",
-    error: { type, message },
-    request_id: requestId,
-  });
+function sendError(response: ServerResponse, status: number, type: string, message: string, requestId: string, api: ApiKind): number {
+  return sendJson(response, status, api === "openai"
+    ? { error: { message, type, param: null, code: null } }
+    : { type: "error", error: { type, message }, request_id: requestId });
 }
 
 function hasValidKey(request: IncomingMessage, expected: string): boolean {
@@ -76,6 +75,11 @@ function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
       onAbort();
     }
   });
+}
+
+function requestedEffort(api: ApiKind, body: Record<string, unknown>): unknown {
+  const settings = api === "openai" ? body.reasoning : body.output_config;
+  return typeof settings === "object" && settings !== null ? (settings as Record<string, unknown>).effort : undefined;
 }
 
 function readJson(request: IncomingMessage, limit: number, signal: AbortSignal, progress: RequestProgress, fileLog?: RequestFileLog): Promise<Record<string, unknown>> {
@@ -113,14 +117,7 @@ function readJson(request: IncomingMessage, limit: number, signal: AbortSignal, 
         if (typeof body !== "object" || body === null || Array.isArray(body)) {
           throw new Error();
         }
-        const payload = body as Record<string, unknown>;
-        const outputConfig = payload.output_config;
-        progress.received(
-          typeof outputConfig === "object" && outputConfig !== null
-            ? (outputConfig as Record<string, unknown>).effort
-            : undefined,
-        );
-        resolve(payload);
+        resolve(body as Record<string, unknown>);
       } catch {
         reject(new HttpError(400, "invalid_request_error", "请求体必须是有效的 JSON 对象。"));
       }
@@ -143,20 +140,20 @@ function readJson(request: IncomingMessage, limit: number, signal: AbortSignal, 
   });
 }
 
-function makeUpstreamHeaders(request: IncomingMessage, token: string): Headers {
+function makeUpstreamHeaders(request: IncomingMessage, token: string, api: ApiKind): Headers {
   const headers = new Headers({
     authorization: `Bearer ${token}`,
     "content-type": "application/json",
     "accept-encoding": "identity",
   });
   // 只透传协议相关头；本地 key、Cookie 和客户端 Authorization 绝不能发往 Azure。
-  for (const name of ["accept", "anthropic-version", "anthropic-beta"]) {
+  for (const name of api === "openai" ? ["accept"] : ["accept", "anthropic-version", "anthropic-beta"]) {
     const value = request.headers[name];
     if (typeof value === "string") {
       headers.set(name, value);
     }
   }
-  if (!headers.has("anthropic-version")) {
+  if (api === "anthropic" && !headers.has("anthropic-version")) {
     headers.set("anthropic-version", "2023-06-01");
   }
   return headers;
@@ -244,6 +241,7 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
     const controller = new AbortController();
     const idle = createIdleTimeout(() => controller.abort(new UpstreamIdleTimeoutError()), dependencies.scheduleTimeout);
     let stage: ProxyErrorRecord["stage"] = "request";
+    let api: ApiKind = "anthropic";
     const secrets = new Set([config.localApiKey]);
     const onDisconnect = () => {
       if (!response.writableFinished && !controller.signal.aborted) {
@@ -261,12 +259,19 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
         progress.setResponseBytes(sendJson(response, 200, { status: "ok" }));
         return;
       }
+      api = /^\/openai(?:\/|$)/.test(path) ? "openai" : "anthropic";
       if (!hasValidKey(request, config.localApiKey)) {
         throw new HttpError(401, "authentication_error", "本地 API key 无效，请与 LOCAL_API_KEY 保持一致。");
       }
+      const target = api === "openai" ? config.openai : { baseUrl: config.foundryBaseUrl, model: config.defaultModel };
+      if (!target) {
+        throw new HttpError(404, "not_found_error", "未设置 FOUNDRY_OPENAI_ENDPOINT，GPT 代理未启用。");
+      }
 
-      const route = path.replace(/^\/anthropic(?=\/)/, "").replace(/^\/v1(?=\/)/, "");
-      if (route === "/models" || route.startsWith("/models/")) {
+      const route = api === "openai"
+        ? path.replace(/^\/openai/, "").replace(/^\/v1(?=\/|$)/, "")
+        : path.replace(/^\/anthropic(?=\/)/, "").replace(/^\/v1(?=\/)/, "");
+      if (api === "anthropic" && (route === "/models" || route.startsWith("/models/"))) {
         if (request.method !== "GET") {
           response.setHeader("allow", "GET");
           throw new HttpError(405, "invalid_request_error", "此接口仅支持 GET。");
@@ -288,8 +293,10 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
         return;
       }
 
-      if (route !== "/messages" && route !== "/messages/count_tokens") {
-        throw new HttpError(404, "not_found_error", "接口不存在；请使用 /v1/messages 或 /v1/models。");
+      if (!(api === "openai" ? ["/responses"] : ["/messages", "/messages/count_tokens"]).includes(route)) {
+        throw new HttpError(404, "not_found_error", api === "openai"
+          ? "接口不存在；请使用 /openai/v1/responses。"
+          : "接口不存在；请使用 /v1/messages 或 /v1/models。");
       }
       if (request.method !== "POST") {
         response.setHeader("allow", "POST");
@@ -305,12 +312,13 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       fileLog = dependencies.fileLogger?.startRequest(startedAt);
       const body = await readJson(request, config.maxRequestBodyBytes, controller.signal, progress, fileLog);
       if (body.model === undefined) {
-        body.model = config.defaultModel;
+        body.model = target.model;
       }
+      progress.received(requestedEffort(api, body), body.model);
       if (typeof body.model !== "string" || !body.model.trim()) {
         throw new HttpError(400, "invalid_request_error", "model 必须是非空字符串。");
       }
-      const upstreamUrl = new URL(`${config.foundryBaseUrl}/v1${route}`);
+      const upstreamUrl = new URL(`${target.baseUrl}/v1${route}`);
       upstreamUrl.search = localUrl.search;
       const encodedBody = JSON.stringify(body);
 
@@ -321,7 +329,7 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
         idle.reset();
         const upstream = await abortable(upstreamFetch(upstreamUrl, {
           method: "POST",
-          headers: makeUpstreamHeaders(request, token),
+          headers: makeUpstreamHeaders(request, token, api),
           body: encodedBody,
           redirect: "manual",
           signal: controller.signal,
@@ -346,7 +354,7 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       }
       if (upstream.status >= 300 && upstream.status < 400) {
         await copyResponse(upstream, undefined, controller.signal, progress, idle.reset, fileLog);
-        throw new HttpError(502, "api_error", "Foundry 返回了重定向，请检查 FOUNDRY_ENDPOINT；代理不会跟随重定向。");
+        throw new HttpError(502, "api_error", `Foundry 返回了重定向，请检查 ${api === "openai" ? "FOUNDRY_OPENAI_ENDPOINT" : "FOUNDRY_ENDPOINT"}；代理不会跟随重定向。`);
       }
       progress.responseReceived();
       const errorPreview = await copyResponse(upstream, response, controller.signal, progress, idle.reset, fileLog);
@@ -383,7 +391,7 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       }
       request.resume();
       response.setHeader("connection", "close");
-      progress.setResponseBytes(sendError(response, status, error instanceof HttpError ? error.type : "api_error", message, requestId));
+      progress.setResponseBytes(sendError(response, status, error instanceof HttpError ? error.type : "api_error", message, requestId, api));
     } finally {
       const endedAt = Date.now();
       idle.dispose();

@@ -3,15 +3,37 @@ import { lstat, readFile, rename, stat, unlink, writeFile } from "node:fs/promis
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "./config.js";
-import { modelPreferences } from "./model-preferences.js";
+import { modelPreferences, type ApiKind } from "./model-preferences.js";
 
-const providerName = "anthropic-proxy";
 type JsonObject = Record<string, unknown>;
 
 export type CopilotRegistration =
-  | { status: "configured"; configPath: string; command: string; updated: boolean }
+  | { status: "configured"; configPath: string; commands: Partial<Record<ApiKind, string>>; updated: boolean }
   | { status: "missing-directory" }
   | { status: "failed"; message: string };
+
+interface ProxiedModel {
+  api: ApiKind;
+  provider: string;
+  deployment: string;
+  // 除 name 和 apiKey 外，由本代理决定的 provider 字段。
+  settings: JsonObject;
+}
+
+function proxiedModels(config: Config): ProxiedModel[] {
+  const host = config.host.includes(":") ? `[${config.host}]` : config.host;
+  const localUrl = `http://${host}:${config.port}`;
+  return [
+    { api: "anthropic", provider: "anthropic-proxy", deployment: config.defaultModel, settings: { type: "anthropic", baseUrl: localUrl } },
+    ...(config.openai ? [{
+      api: "openai" as const,
+      provider: "openai-proxy",
+      deployment: config.openai.model,
+      // 本代理只实现 HTTP 上的 Responses API，不能让客户端改用 Chat Completions 或 WebSocket。
+      settings: { type: "openai", wireApi: "responses", transport: "http", baseUrl: `${localUrl}/openai/v1` },
+    }] : []),
+  ];
+}
 
 class ProviderConfigError extends Error {}
 
@@ -63,57 +85,60 @@ function upsert(entries: unknown[], matches: (entry: JsonObject) => boolean, upd
 }
 
 function mergeConfiguration(existing: JsonObject, config: Config): JsonObject {
-  const host = config.host.includes(":") ? `[${config.host}]` : config.host;
-  const providers = upsert((existing.providers as unknown[]) ?? [], (entry) => entry.name === providerName, (entry) => {
-    const provider: JsonObject = {
-      ...entry,
-      name: providerName,
-      type: "anthropic",
-      baseUrl: `http://${host}:${config.port}`,
-      apiKey: config.localApiKey,
-    };
-    // 本代理使用当前 .env 的本地 key，不能让旧认证来源或认证头覆盖它。
-    for (const key of ["apiKeyEnvVar", "apiKeyCommand", "bearerToken", "bearerTokenEnvVar", "bearerTokenCommand"]) {
-      delete provider[key];
-    }
-    if (isObject(provider.headers)) {
-      provider.headers = Object.fromEntries(Object.entries(provider.headers).filter(([name]) =>
-        !["authorization", "x-api-key", "api-key"].includes(name.toLowerCase()),
-      ));
-    }
-    return provider;
-  });
-  const models = upsert(
-    (existing.models as unknown[]) ?? [],
-    (entry) => entry.provider === providerName && entry.id === config.defaultModel,
-    (entry) => {
-      const baseModel = typeof entry.modelId === "string" && entry.modelId ? entry.modelId : config.defaultModel;
-      const capabilities = isObject(entry.capabilities) ? entry.capabilities : undefined;
-      const limits = capabilities && isObject(capabilities.limits) ? capabilities.limits : undefined;
-      return {
+  let providers = (existing.providers as unknown[]) ?? [];
+  let models = (existing.models as unknown[]) ?? [];
+  for (const target of proxiedModels(config)) {
+    const preferences = modelPreferences[target.api];
+    providers = upsert(providers, (entry) => entry.name === target.provider, (entry) => {
+      const provider: JsonObject = {
         ...entry,
-        id: config.defaultModel,
-        provider: providerName,
-        // CLI 使用基础型号匹配模型能力，wireModel 保留实际的 Foundry 部署名。
-        modelId: baseModel === "claude-opus-5-5" ? "claude-opus-5.5" : baseModel,
-        wireModel: config.defaultModel,
-        maxContextWindowTokens: modelPreferences.maxContextWindowTokens,
-        maxPromptTokens: modelPreferences.maxPromptTokens,
-        maxOutputTokens: modelPreferences.maxOutputTokens,
-        ...(limits ? {
-          capabilities: {
-            ...capabilities,
-            limits: {
-              ...limits,
-              max_context_window_tokens: modelPreferences.maxContextWindowTokens,
-              max_prompt_tokens: modelPreferences.maxPromptTokens,
-              max_output_tokens: modelPreferences.maxOutputTokens,
-            },
-          },
-        } : {}),
+        name: target.provider,
+        ...target.settings,
+        apiKey: config.localApiKey,
       };
-    },
-  );
+      // 本代理使用当前 .env 的本地 key，不能让旧认证来源或认证头覆盖它。
+      for (const key of ["apiKeyEnvVar", "apiKeyCommand", "bearerToken", "bearerTokenEnvVar", "bearerTokenCommand"]) {
+        delete provider[key];
+      }
+      if (isObject(provider.headers)) {
+        provider.headers = Object.fromEntries(Object.entries(provider.headers).filter(([name]) =>
+          !["authorization", "x-api-key", "api-key"].includes(name.toLowerCase()),
+        ));
+      }
+      return provider;
+    });
+    models = upsert(
+      models,
+      (entry) => entry.provider === target.provider && entry.id === target.deployment,
+      (entry) => {
+        const baseModel = typeof entry.modelId === "string" && entry.modelId ? entry.modelId : target.deployment;
+        const capabilities = isObject(entry.capabilities) ? entry.capabilities : undefined;
+        const limits = capabilities && isObject(capabilities.limits) ? capabilities.limits : undefined;
+        return {
+          ...entry,
+          id: target.deployment,
+          provider: target.provider,
+          // CLI 使用基础型号匹配模型能力，wireModel 保留实际的 Foundry 部署名。
+          modelId: baseModel === "claude-opus-5-5" ? "claude-opus-5.5" : baseModel,
+          wireModel: target.deployment,
+          maxContextWindowTokens: preferences.maxContextWindowTokens,
+          maxPromptTokens: preferences.maxPromptTokens,
+          maxOutputTokens: preferences.maxOutputTokens,
+          ...(limits ? {
+            capabilities: {
+              ...capabilities,
+              limits: {
+                ...limits,
+                max_context_window_tokens: preferences.maxContextWindowTokens,
+                max_prompt_tokens: preferences.maxPromptTokens,
+                max_output_tokens: preferences.maxOutputTokens,
+              },
+            },
+          } : {}),
+        };
+      },
+    );
+  }
   return { ...existing, providers, models };
 }
 
@@ -123,9 +148,13 @@ export async function registerCopilotProvider(
 ): Promise<CopilotRegistration> {
   const directory = join(options.profileDirectory ?? (process.env.USERPROFILE || homedir()), ".copilot");
   const configPath = join(directory, "providers.json");
-  const modelReference = `${providerName}/${config.defaultModel}`;
-  const command = `copilot --model '${modelReference.replaceAll("'", "''")}' --context ${modelPreferences.contextTier} --reasoning-effort ${modelPreferences.reasoningEffort}`;
-  const success = (updated: boolean): CopilotRegistration => ({ status: "configured", configPath, command, updated });
+  const commands: Partial<Record<ApiKind, string>> = {};
+  for (const target of proxiedModels(config)) {
+    const reference = `${target.provider}/${target.deployment}`;
+    const preferences = modelPreferences[target.api];
+    commands[target.api] = `copilot --model '${reference.replaceAll("'", "''")}' --context ${preferences.contextTier} --reasoning-effort ${preferences.reasoningEffort}`;
+  }
+  const success = (updated: boolean): CopilotRegistration => ({ status: "configured", configPath, commands, updated });
 
   try {
     let folder;

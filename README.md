@@ -1,6 +1,6 @@
 # Anthropic Proxy
 
-将支持 Anthropic API 的客户端（如 GitHub Copilot）接入 Azure AI Foundry 的本地代理。通过浏览器登录 Microsoft Entra ID，支持流式响应、令牌自动续期和可选请求日志。
+将 GitHub Copilot 等客户端接入 Azure AI Foundry 的本地代理：Claude 走 Anthropic Messages API，GPT 走 OpenAI Responses API，两者共用一次 Microsoft Entra ID 浏览器登录。支持流式响应、令牌自动续期和可选请求日志。
 
 ## 快速开始
 
@@ -16,10 +16,14 @@ Copy-Item .env.example .env
 | 变量 | 说明 |
 | --- | --- |
 | `LOCAL_API_KEY` | 自行指定的本地 key，客户端需填写相同值 |
-| `FOUNDRY_ENDPOINT` | Foundry 的 Anthropic Messages 地址 |
+| `FOUNDRY_ENDPOINT` | Foundry 的 Anthropic Messages 地址（Claude） |
+| `DEFAULT_MODEL` | Claude 在 Foundry 中的部署名，默认 `claude-opus-5-5` |
+| `FOUNDRY_OPENAI_ENDPOINT` | Foundry 的 OpenAI Responses 地址（GPT），例如 `https://xxx.services.ai.azure.com/openai/v1/responses`；留空则不启用 GPT |
+| `OPENAI_MODEL` | GPT 在 Foundry 中的部署名，默认 `gpt-6.3-astra` |
 | `AZURE_TENANT_ID` | Azure 租户 ID |
-| `DEFAULT_MODEL` | Foundry 中的实际模型部署名 |
 | `PORT` | 本地端口，默认 `8787` |
+
+两个模型使用同一个登录令牌，需要在同一租户内都有 Foundry 访问权限。
 
 启动并在浏览器中完成登录：
 
@@ -33,28 +37,48 @@ npm run dev
 
 在 GitHub Copilot 或其他客户端中添加自定义 provider：
 
-| 字段 | 值 |
-| --- | --- |
-| 类型 | `Anthropic` |
-| Base URL | `http://127.0.0.1:8787` |
-| API key | `.env` 中的 `LOCAL_API_KEY` |
-| 模型 | `.env` 中的 `DEFAULT_MODEL` |
+| 字段 | Claude | GPT |
+| --- | --- | --- |
+| 类型 | `Anthropic` | `OpenAI`，使用 Responses API |
+| Base URL | `http://127.0.0.1:8787` | `http://127.0.0.1:8787/openai/v1` |
+| API key | `.env` 中的 `LOCAL_API_KEY` | 同左 |
+| 模型 | `.env` 中的 `DEFAULT_MODEL` | `.env` 中的 `OPENAI_MODEL` |
 
-Base URL 不要附加 `/v1/messages`；修改端口后同步调整地址。
+Base URL 不要附加 `/v1/messages` 或 `/responses`；修改端口后同步调整地址。GPT 只支持 HTTP 上的 Responses API，不支持 Chat Completions 和 WebSocket。
 
-Copilot app 的模型设置：Max prompt tokens `1000000`、Max output tokens `64000`，启用 Max effort 能力并勾选 Supports image input。**模型编辑页只声明支持哪些 effort，使用时还需在会话里选择 Max。** 启动信息区会显示同样的提示。
+Copilot app 的模型设置：
+
+| 模型 | Max prompt tokens | Max output tokens | Effort | 图片输入 |
+| --- | --- | --- | --- | --- |
+| Claude | `1000000` | `64000` | 启用 Max | 勾选 Supports image input |
+| GPT | `922000` | `128000` | 启用 Max | 勾选 Supports image input |
+
+**模型编辑页只声明支持哪些 effort，使用时还需在会话里选择 Max。** 启动信息区会显示同样的提示。
 
 ### GitHub Copilot CLI
 
 启动时若发现 `%USERPROFILE%\.copilot` 目录，会自动创建或更新其中的 `providers.json`，保留其他 provider/model 配置。目录不存在时跳过；已有文件格式有误时保留原文件并提示。
 
-服务就绪后，控制台会显示配置位置和启动命令，例如：
+配置会同步本地地址、API key 和模型部署名，写入两个 provider：
+
+| Provider | 协议 | 模型 | 总窗口 | 输入预算 | 输出上限 |
+| --- | --- | --- | --- | --- | --- |
+| `anthropic-proxy` | Anthropic Messages | `DEFAULT_MODEL` | `1000000` | `1000000` | `64000` |
+| `openai-proxy` | OpenAI Responses（HTTP） | `OPENAI_MODEL` | `1050000` | `922000` | `128000` |
+
+未设置 `FOUNDRY_OPENAI_ENDPOINT` 时只写入 Claude。请妥善保管用户目录中的配置文件。总窗口由输入和输出共享，输入接近上限时，可生成的输出会相应减少。
+
+服务就绪后，控制台会显示配置位置和两条启动命令，例如：
 
 ```powershell
 copilot --model 'anthropic-proxy/claude-opus-5-5' --context long_context --reasoning-effort max
 ```
 
-配置会同步本地地址、API key 和模型部署名，并写入总窗口 `1000000`、输入预算 `1000000`、输出上限 `64000`；请妥善保管用户目录中的配置文件。1M 是输入和输出共享的窗口，输入接近上限时，可生成的输出会相应减少。
+```powershell
+copilot --model 'openai-proxy/gpt-6.3-astra' --context long_context --reasoning-effort max
+```
+
+GPT-6.3 Astra 的 effort 可选 `low`、`medium`、`high`、`xhigh`、`max`，不支持 `none`；单次请求输入超过 272k tokens 时整次请求按长上下文价格计费。控制台的请求记录会显示模型名，便于区分两种流量。
 
 ### Claude Code
 

@@ -38,7 +38,9 @@ test("新建 providers.json 并同步本地地址、密钥和模型，返回命�
     return;
   }
   assert.equal(result.configPath, target.path);
-  assert.equal(result.command, "copilot --model 'anthropic-proxy/claude-opus-5-5' --context long_context --reasoning-effort max");
+  assert.deepEqual(result.commands, {
+    anthropic: "copilot --model 'anthropic-proxy/claude-opus-5-5' --context long_context --reasoning-effort max",
+  });
   assert.equal(result.updated, true);
   assert.doesNotMatch(JSON.stringify(result), /test-local-secret/);
   assert.deepEqual(JSON.parse(await readFile(target.path, "utf8")), {
@@ -205,9 +207,91 @@ test("支持 IPv6 地址，启动命令正确引用包含特殊字符的模型�
   });
   assert.equal(result.status, "configured");
   if (result.status === "configured") {
-    assert.equal(result.command, "copilot --model 'anthropic-proxy/model''s $name' --context long_context --reasoning-effort max");
+    assert.equal(result.commands.anthropic, "copilot --model 'anthropic-proxy/model''s $name' --context long_context --reasoning-effort max");
   }
   const saved = JSON.parse(await readFile(target.path, "utf8"));
   assert.equal(saved.providers[0].baseUrl, "http://[::1]:8989");
   assert.equal(saved.models[0].wireModel, "model's $name");
+});
+
+const openaiConfig = readConfig({
+  LOCAL_API_KEY: "test-local-secret",
+  FOUNDRY_ENDPOINT: "https://example.services.ai.azure.com/anthropic",
+  FOUNDRY_OPENAI_ENDPOINT: "https://example.services.ai.azure.com/openai/v1/responses",
+  AZURE_TENANT_ID: "test-tenant",
+  PORT: "8989",
+});
+
+test("启用 GPT 时同时注册 Responses provider 和模型，两个模型各有启动命令且再次启动不重复写入", async (t) => {
+  const target = await profile(t);
+  const result = await registerCopilotProvider(openaiConfig, { profileDirectory: target.directory });
+  assert.equal(result.status, "configured");
+  if (result.status !== "configured") {
+    return;
+  }
+  assert.deepEqual(result.commands, {
+    anthropic: "copilot --model 'anthropic-proxy/claude-opus-5-5' --context long_context --reasoning-effort max",
+    openai: "copilot --model 'openai-proxy/gpt-6.3-astra' --context long_context --reasoning-effort max",
+  });
+  assert.doesNotMatch(JSON.stringify(result), /test-local-secret/);
+  const saved = JSON.parse(await readFile(target.path, "utf8"));
+  assert.deepEqual(saved.providers.map((provider: { name: string }) => provider.name), ["anthropic-proxy", "openai-proxy"]);
+  assert.deepEqual(saved.providers[1], {
+    name: "openai-proxy",
+    type: "openai",
+    wireApi: "responses",
+    transport: "http",
+    baseUrl: "http://127.0.0.1:8989/openai/v1",
+    apiKey: "test-local-secret",
+  });
+  assert.deepEqual(saved.models[1], {
+    id: "gpt-6.3-astra",
+    provider: "openai-proxy",
+    modelId: "gpt-6.3-astra",
+    wireModel: "gpt-6.3-astra",
+    maxContextWindowTokens: 1_050_000,
+    maxPromptTokens: 922_000,
+    maxOutputTokens: 128_000,
+  });
+  const again = await registerCopilotProvider(openaiConfig, { profileDirectory: target.directory });
+  assert.equal(again.status === "configured" && again.updated, false);
+});
+
+test("已有 GPT provider 被改成其他协议、WebSocket 或其他认证时恢复为本代理设置，保留自定义头和模型能力", async (t) => {
+  const target = await profile(t);
+  await writeFile(target.path, JSON.stringify({
+    providers: [{
+      name: "openai-proxy",
+      type: "azure",
+      wireApi: "completions",
+      transport: "websockets",
+      baseUrl: "http://localhost:1111/v1",
+      bearerToken: "old-bearer",
+      headers: { Authorization: "old-auth", "x-custom": "keep" },
+    }],
+    models: [{
+      id: "gpt-6.3-astra",
+      provider: "openai-proxy",
+      maxPromptTokens: 272_000,
+      capabilities: { supports: { vision: true }, limits: { max_prompt_tokens: 272_000 } },
+    }],
+  }));
+  const result = await registerCopilotProvider(openaiConfig, { profileDirectory: target.directory });
+  assert.equal(result.status, "configured");
+  const saved = JSON.parse(await readFile(target.path, "utf8"));
+  assert.deepEqual(saved.providers[0], {
+    name: "openai-proxy",
+    type: "openai",
+    wireApi: "responses",
+    transport: "http",
+    baseUrl: "http://127.0.0.1:8989/openai/v1",
+    headers: { "x-custom": "keep" },
+    apiKey: "test-local-secret",
+  });
+  assert.equal(saved.providers[1].name, "anthropic-proxy");
+  assert.equal(saved.models[0].maxPromptTokens, 922_000);
+  assert.deepEqual(saved.models[0].capabilities, {
+    supports: { vision: true },
+    limits: { max_prompt_tokens: 922_000, max_context_window_tokens: 1_050_000, max_output_tokens: 128_000 },
+  });
 });

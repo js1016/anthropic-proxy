@@ -28,6 +28,30 @@ test("拒绝不安全或可能导致错误路由的上游地址", () => {
   }
 });
 
+test("未设置 GPT 地址时不启用；Responses 各级地址统一为 /openai 基础地址并使用默认部署", () => {
+  assert.equal(readConfig(baseEnv).openai, undefined);
+  assert.equal(readConfig({ ...baseEnv, FOUNDRY_OPENAI_ENDPOINT: " ", OPENAI_MODEL: "gpt-6.3-astra" }).openai, undefined);
+  for (const path of ["/openai", "/openai/v1/", "/openai/v1/responses", "/openai/v1/responses/"]) {
+    const config = readConfig({ ...baseEnv, FOUNDRY_OPENAI_ENDPOINT: `https://example.services.ai.azure.com${path}` });
+    assert.deepEqual(config.openai, { baseUrl: "https://example.services.ai.azure.com/openai", model: "gpt-6.3-astra" });
+  }
+  const custom = readConfig({ ...baseEnv, FOUNDRY_OPENAI_ENDPOINT: "https://example.services.ai.azure.com/openai/v1", OPENAI_MODEL: " my-gpt " });
+  assert.equal(custom.openai?.model, "my-gpt");
+  assert.equal(custom.defaultModel, "claude-opus-5-5");
+});
+
+test("拒绝不安全或可能导致错误路由的 GPT 上游地址", () => {
+  for (const endpoint of [
+    "not-a-url",
+    "http://example.services.ai.azure.com/openai/v1/responses",
+    "https://example.services.ai.azure.com/openai/v1/responses?api-version=preview",
+    "https://example.services.ai.azure.com/openai/v1/chat/completions",
+    "https://example.services.ai.azure.com/anthropic/v1/messages",
+  ]) {
+    assert.throws(() => readConfig({ ...baseEnv, FOUNDRY_OPENAI_ENDPOINT: endpoint }), /FOUNDRY_OPENAI_ENDPOINT/);
+  }
+});
+
 test("拒绝缺失的本地凭据、对外监听以及无效的数值配置", () => {
   assert.throws(() => readConfig({ ...baseEnv, LOCAL_API_KEY: "" }), /LOCAL_API_KEY/);
   assert.throws(() => readConfig({ ...baseEnv, LOCAL_API_KEY: "key\ninjected" }), /LOCAL_API_KEY/);

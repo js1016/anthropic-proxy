@@ -1,7 +1,7 @@
 import { createLogUpdate } from "log-update";
-import { styleText } from "node:util";
+import { stripVTControlCharacters, styleText } from "node:util";
 import { formatTimestamp } from "./date-time.js";
-import { modelPreferences } from "./model-preferences.js";
+import { modelPreferences, type ApiKind } from "./model-preferences.js";
 
 type OutputStream = NodeJS.WritableStream & { isTTY?: boolean };
 type LiveRenderer = ((text: string) => void) & { clear(): void };
@@ -15,12 +15,20 @@ interface Options {
   colors?: boolean;
 }
 
+export interface StartupModel {
+  api: ApiKind;
+  // 客户端填写的 Base URL；Anthropic 为本地根地址，OpenAI 为 /openai/v1。
+  baseUrl: string;
+  deployment: string;
+  upstream: string;
+  command?: string;
+}
+
 interface StartupInfo {
   localUrl: string;
-  model: string;
-  upstream: string;
   logDirectory?: string;
-  copilot?: { configPath: string; command: string };
+  copilotConfigPath?: string;
+  models: StartupModel[];
 }
 
 interface RequestState {
@@ -31,11 +39,25 @@ interface RequestState {
   requestBytes: number;
   responseBytes: number;
   requestEffort: string;
+  model?: string;
   failureReason?: string;
 }
 
 const effortValues = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const loadingFrames = ["|", "/", "-", "\\"];
+const apiTitles: Record<ApiKind, { title: string; provider: string }> = {
+  anthropic: { title: "Claude · Anthropic Messages", provider: "Anthropic" },
+  openai: { title: "GPT · OpenAI Responses", provider: "OpenAI（Responses API）" },
+};
+
+function formatModel(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  // 模型名来自客户端请求，只保留可显示字符并限制长度，避免破坏终端状态行。
+  const model = stripVTControlCharacters(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, "").trim().slice(0, 64);
+  return model || undefined;
+}
 
 function formatEffort(value: unknown): string {
   if (value === undefined) {
@@ -57,7 +79,7 @@ function elapsed(state: RequestState, now: number): string {
 
 function requestDetails(state: RequestState, finished = false): string {
   const effort = finished && state.requestEffort === "待解析" ? "未解析" : state.requestEffort;
-  return `${size(state.requestBytes)} | ${effort} effort`;
+  return `${state.model ? `${state.model} | ` : ""}${size(state.requestBytes)} | ${effort} effort`;
 }
 
 function currentLine(state: RequestState, now: number): string {
@@ -114,18 +136,27 @@ export class ConsoleOutput {
       `  ${this.paint(["bold", "cyan"], "Anthropic Proxy", this.stream)}  |  Microsoft Foundry`,
       border,
       row("本地地址", info.localUrl),
-      row("Provider", "Anthropic"),
-      row("模型部署", info.model),
-      row("App 配置", `Prompt=${modelPreferences.maxPromptTokens} · Output=${modelPreferences.maxOutputTokens} · Effort=${modelPreferences.reasoningEffort}（会话选择） · Image=${modelPreferences.supportsImageInput ? "On" : "Off"}`),
-      row("上游地址", info.upstream),
       row("本地密钥", "使用 .env 中的 LOCAL_API_KEY"),
       row("文件日志", info.logDirectory
         ? this.paint("yellow", `已开启 · ${info.logDirectory}`, this.stream)
         : this.paint("dim", "未开启 · npm run dev -- --log", this.stream)),
-      ...(info.copilot ? [
-        row("CLI 配置", info.copilot.configPath),
-        row("CLI 启动", this.paint("green", info.copilot.command, this.stream)),
-      ] : []),
+      ...(info.copilotConfigPath ? [row("CLI 配置", info.copilotConfigPath)] : []),
+      ...info.models.flatMap((model) => {
+        const preferences = modelPreferences[model.api];
+        return [
+          "",
+          `  ${this.paint("bold", apiTitles[model.api].title, this.stream)}`,
+          row("Provider", `${apiTitles[model.api].provider} · ${model.baseUrl}`),
+          row("模型部署", model.deployment),
+          row("App 配置", `Prompt=${preferences.maxPromptTokens} · Output=${preferences.maxOutputTokens} · Effort=${preferences.reasoningEffort}（会话选择） · Image=${preferences.supportsImageInput ? "On" : "Off"}`),
+          row("上游地址", model.upstream),
+          ...(model.command ? [row("CLI 启动", this.paint("green", model.command, this.stream))] : []),
+        ];
+      }),
+      ...(info.models.some((model) => model.api === "openai") ? [] : [
+        "",
+        row("GPT 代理", this.paint("dim", "未启用 · 在 .env 设置 FOUNDRY_OPENAI_ENDPOINT", this.stream)),
+      ]),
       border,
       `  ${this.paint("dim", "按 Ctrl+C 停止服务", this.stream)}`,
       "",
@@ -223,8 +254,9 @@ export class RequestProgress {
     this.state.requestBytes = bytes;
   }
 
-  received(effort?: unknown): void {
+  received(effort?: unknown, model?: unknown): void {
     this.state.requestEffort = formatEffort(effort);
+    this.state.model = formatModel(model);
     this.render();
   }
 
