@@ -12,7 +12,7 @@
     "build": "tsc --project tsconfig.json",
     "start": "node --enable-source-maps dist\\index.js",
     "typecheck": "tsc --project tsconfig.test.json",
-    "test": "tsx --test test\\config.test.ts test\\arguments.test.ts test\\claude-launcher.test.ts test\\copilot-provider.test.ts test\\file-logger.test.ts test\\authentication.test.ts test\\token-provider.test.ts test\\console-output.test.ts test\\error-diagnostics.test.ts test\\idle-timeout.test.ts test\\upstream-client.test.ts test\\server.test.ts"
+    "test": "tsx --test test\\config.test.ts test\\arguments.test.ts test\\claude-launcher.test.ts test\\copilot-provider.test.ts test\\file-logger.test.ts test\\authentication.test.ts test\\token-provider.test.ts test\\console-output.test.ts test\\error-diagnostics.test.ts test\\idle-timeout.test.ts test\\image-limit.test.ts test\\upstream-client.test.ts test\\server.test.ts"
   },
   "dependencies": {
     "@azure/msal-node": "^7.2.1",

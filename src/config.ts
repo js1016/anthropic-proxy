@@ -8,7 +8,7 @@ export interface Config {
   foundryBaseUrl: string;
   defaultModel: string;
   // 未设置 FOUNDRY_OPENAI_ENDPOINT 时不启用 GPT（OpenAI Responses）代理。
-  openai?: { baseUrl: string; model: string };
+  openai?: { baseUrl: string; model: string; maxImages: number };
   azureTenantId: string;
   maxRequestBodyBytes: number;
 }
@@ -89,8 +89,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     openai: openaiEndpoint ? {
       baseUrl: normalizeEndpoint("FOUNDRY_OPENAI_ENDPOINT", openaiEndpoint, "openai"),
       model: env.OPENAI_MODEL?.trim() || "gpt-6.3-astra",
+      // Azure OpenAI 单次请求（含历史记录）最多接受 50 张图片。
+      maxImages: readInteger(env, "OPENAI_MAX_IMAGES", 50, 1, 1500),
     } : undefined,
     azureTenantId,
-    maxRequestBodyBytes: readInteger(env, "MAX_REQUEST_BODY_MB", 32, 1, 256) * 1024 * 1024,
+    // Codex 等客户端每轮重发完整历史（含全部截图），长会话的请求体可达上百 MiB。
+    maxRequestBodyBytes: readInteger(env, "MAX_REQUEST_BODY_MB", 256, 1, 512) * 1024 * 1024,
   };
 }

@@ -7,6 +7,7 @@ import { consoleOutput, type ConsoleOutput, type RequestProgress } from "./conso
 import type { FileLogger, RequestFileLog, UpstreamResponseInfo } from "./file-logger.js";
 import { describeError, errorSummary, redactDiagnostic, upstreamErrorReason, type ProxyErrorRecord } from "./error-diagnostics.js";
 import { createIdleTimeout, upstreamIdleTimeoutMs, UpstreamIdleTimeoutError, type TimeoutScheduler } from "./idle-timeout.js";
+import { omitOldestImages } from "./image-limit.js";
 import type { ApiKind } from "./model-preferences.js";
 import { AzureAuthenticationError, type TokenProvider } from "./token-provider.js";
 import { createUpstreamClient } from "./upstream-client.js";
@@ -159,6 +160,27 @@ function makeUpstreamHeaders(request: IncomingMessage, token: string, api: ApiKi
   return headers;
 }
 
+// SSE 终止事件。事件名必须位于行首，JSON 字符串内的同名文本不会误判。
+const terminalEvent = /\n(?:event: ?(?:response\.(?:completed|incomplete|failed)|message_stop)\r?\n|data: ?\{"type": ?"(?:response\.(?:completed|incomplete|failed)|message_stop)")/;
+
+function createTerminalEventDetector(onTerminalEvent: () => void): (chunk: Buffer) => void {
+  let tail = "\n";
+  let found = false;
+  return (chunk) => {
+    if (found) {
+      return;
+    }
+    // 保留上一块末尾，避免终止事件恰好被拆在两个数据块之间。
+    const text = tail + chunk.toString("latin1");
+    if (terminalEvent.test(text)) {
+      found = true;
+      onTerminalEvent();
+      return;
+    }
+    tail = text.slice(-64);
+  };
+}
+
 function responseInfo(upstream: Response): UpstreamResponseInfo {
   return {
     statusCode: upstream.status,
@@ -176,7 +198,12 @@ async function copyResponse(
   progress: RequestProgress,
   onActivity: () => void,
   fileLog?: RequestFileLog,
+  onTerminalEvent?: () => void,
 ): Promise<string> {
+  // 只认成功的 SSE 流；上游错误响应仍按失败记录。
+  const detectTerminalEvent = onTerminalEvent && upstream.status === 200 && upstream.headers.get("content-type")?.includes("text/event-stream")
+    ? createTerminalEventDetector(onTerminalEvent)
+    : undefined;
   if (response) {
     response.statusCode = upstream.status;
     for (const [name, value] of Object.entries(responseInfo(upstream).headers)) {
@@ -207,6 +234,7 @@ async function copyResponse(
           previewLength += part.length;
         }
         fileLog?.appendResponse(chunk);
+        detectTerminalEvent?.(chunk);
         callback(null, chunk);
       },
     });
@@ -243,9 +271,13 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
     let stage: ProxyErrorRecord["stage"] = "request";
     let api: ApiKind = "anthropic";
     const secrets = new Set([config.localApiKey]);
+    // 已向客户端转发 SSE 终止事件。Codex 收到 response.completed 后会立即断开连接，此后的断开不算失败。
+    let completed = false;
     const onDisconnect = () => {
       if (!response.writableFinished && !controller.signal.aborted) {
-        controller.abort(Object.assign(new Error("客户端在消息完成前断开连接。"), { code: "CLIENT_DISCONNECTED" }));
+        controller.abort(completed
+          ? Object.assign(new Error("客户端在收到完整响应后断开连接。"), { code: "CLIENT_CLOSED" })
+          : Object.assign(new Error("客户端在消息完成前断开连接。"), { code: "CLIENT_DISCONNECTED" }));
       }
     };
     request.once("aborted", onDisconnect);
@@ -318,6 +350,14 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       if (typeof body.model !== "string" || !body.model.trim()) {
         throw new HttpError(400, "invalid_request_error", "model 必须是非空字符串。");
       }
+      if (api === "openai" && config.openai) {
+        const omitted = omitOldestImages(body, config.openai.maxImages);
+        if (omitted > 0) {
+          const note = `已省略最早的 ${omitted} 张图片（单次请求最多 ${config.openai.maxImages} 张）`;
+          progress.note(note);
+          fileLog?.note(note);
+        }
+      }
       const upstreamUrl = new URL(`${target.baseUrl}/v1${route}`);
       upstreamUrl.search = localUrl.search;
       const encodedBody = JSON.stringify(body);
@@ -357,11 +397,18 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
         throw new HttpError(502, "api_error", `Foundry 返回了重定向，请检查 ${api === "openai" ? "FOUNDRY_OPENAI_ENDPOINT" : "FOUNDRY_ENDPOINT"}；代理不会跟随重定向。`);
       }
       progress.responseReceived();
-      const errorPreview = await copyResponse(upstream, response, controller.signal, progress, idle.reset, fileLog);
+      const errorPreview = await copyResponse(upstream, response, controller.signal, progress, idle.reset, fileLog, () => {
+        completed = true;
+      });
       if (upstream.status !== 200) {
         progress.fail(upstreamErrorReason(upstream.status, responseInfo(upstream).statusText, errorPreview, secrets));
       }
     } catch (error) {
+      if (completed) {
+        // 终止事件已转发，响应在协议上已经完整；之后的断开或上游收尾异常都不影响客户端。
+        response.destroy();
+        return;
+      }
       const failedStage = stage as ProxyErrorRecord["stage"];
       const timedOut = controller.signal.reason instanceof UpstreamIdleTimeoutError;
       const failure = timedOut || (controller.signal.aborted && error instanceof Error && error.name === "AbortError")
@@ -397,7 +444,7 @@ export function createProxyServer(config: Config, dependencies: Dependencies): S
       idle.dispose();
       request.off("aborted", onDisconnect);
       response.off("close", onDisconnect);
-      progress.finish(response.headersSent ? response.statusCode : undefined, response.destroyed && !response.writableFinished);
+      progress.finish(response.headersSent ? response.statusCode : undefined, response.destroyed && !response.writableFinished && !completed);
       await fileLog?.finish(endedAt);
     }
   }

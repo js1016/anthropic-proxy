@@ -18,6 +18,8 @@ export interface RequestLogData {
   timeTaken: number;
   startTime: string;
   endTime: string | null;
+  // 代理对转发内容所做的调整；request 字段始终保存客户端发来的原始请求。
+  notes?: string[];
   proxyError?: ProxyErrorRecord;
   upstreamErrors?: UpstreamErrorResponse[];
 }
@@ -161,6 +163,10 @@ export class RequestFileLog {
     if (info && info.statusCode !== 200) {
       void this.save();
     }
+  }
+
+  note(message: string): void {
+    (this.data.notes ??= []).push(message);
   }
 
   recordProxyError(error: ProxyErrorRecord): void {

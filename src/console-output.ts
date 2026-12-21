@@ -40,6 +40,7 @@ interface RequestState {
   responseBytes: number;
   requestEffort: string;
   model?: string;
+  note?: string;
   failureReason?: string;
 }
 
@@ -218,7 +219,7 @@ export class ConsoleOutput {
           ? state.sent === undefined ? "成功完成本地请求" : "成功完成消息代理"
           : `消息代理失败（HTTP ${status ?? "未知"}）`;
       const finishedAt = this.now();
-      const message = `${formatTimestamp(finishedAt)} - ${result}，请求：${requestDetails(state, true)}，响应：${size(state.responseBytes)} | ${elapsed(state, finishedAt)}${state.failureReason ? `，原因：${state.failureReason}` : ""}`;
+      const message = `${formatTimestamp(finishedAt)} - ${result}，请求：${requestDetails(state, true)}，响应：${size(state.responseBytes)} | ${elapsed(state, finishedAt)}${state.note ? `，${state.note}` : ""}${state.failureReason ? `，原因：${state.failureReason}` : ""}`;
       this.writePermanent(this.formatLine(message, result.startsWith("成功") ? "green" : "red", this.stream, false), this.stream);
     });
   }
@@ -262,6 +263,11 @@ export class RequestProgress {
 
   fail(reason: string): void {
     this.state.failureReason = reason;
+  }
+
+  /** 代理对请求做了调整（例如省略旧图片）时，在完成记录中附带说明。 */
+  note(message: string): void {
+    this.state.note = message;
   }
 
   forwarded(): void {

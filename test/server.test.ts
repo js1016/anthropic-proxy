@@ -635,7 +635,92 @@ test("转发前日志已保存客户端原始 JSON，完成后补齐上游 JSON�
   assert.equal((await readdir(fileLogger.directory)).length, 1);
 });
 
-const gpt = { baseUrl: "https://example.services.ai.azure.com/openai", model: "gpt-6.3-astra" };
+const gpt = { baseUrl: "https://example.services.ai.azure.com/openai", model: "gpt-6.3-astra", maxImages: 50 };
+
+test("GPT 请求图片超过 Azure 上限时省略最早的一批，日志保留原始请求并记录说明", async (t) => {
+  const ui = createTestOutput();
+  const fileLogger = await createTestFileLogger(t);
+  // Codex 的截图位于工具输出中，每轮都会完整重发。
+  const input = Array.from({ length: 51 }, (_, id) => ({
+    type: "custom_tool_call_output",
+    call_id: `call-${id}`,
+    output: [{ type: "input_text", text: `step ${id}` }, { type: "input_image", image_url: `data:image/png;base64,${id}` }],
+  }));
+  let forwarded!: { input: { output: { type: string }[] }[] };
+  const base = await startProxy(t, {
+    output: ui.output,
+    fileLogger,
+    config: { openai: gpt },
+    fetch: async (_input, init) => {
+      forwarded = JSON.parse(init?.body as string);
+      return Response.json({ id: "resp_1", object: "response", output: [] });
+    },
+  });
+  const response = await fetch(`${base}/openai/v1/responses`, { method: "POST", headers, body: JSON.stringify({ input }) });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.deepEqual(
+    forwarded.input.map((item) => item.output[1]!.type),
+    [...Array<string>(25).fill("input_text"), ...Array<string>(26).fill("input_image")],
+  );
+  const log = await loggedRequest(fileLogger);
+  assert.deepEqual(log.notes, ["已省略最早的 25 张图片（单次请求最多 50 张）"]);
+  assert.equal(JSON.stringify(log.request).match(/input_image/g)?.length, 51);
+  assert.match(ui.stream.text, /成功完成消息代理，.*，已省略最早的 25 张图片（单次请求最多 50 张）/);
+});
+
+test("客户端收到终止事件后立即断开按正常完成记录；终止事件前断开仍记为中断", { timeout: 10_000 }, async (t) => {
+  const encoder = new TextEncoder();
+  // 正文里出现的事件名文本不应被当作终止事件。
+  const delta = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"event: response.completed\\n"}\n\n';
+  const terminal = 'event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n';
+  for (const closeAfterTerminal of [true, false]) {
+    const ui = createTestOutput();
+    const fileLogger = await createTestFileLogger(t);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let upstreamSignal!: AbortSignal;
+    const base = await startProxy(t, {
+      output: ui.output,
+      fileLogger,
+      config: { openai: gpt },
+      fetch: async (_input, init) => {
+        upstreamSignal = init!.signal!;
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            controller.enqueue(encoder.encode(delta));
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const response = await fetch(`${base}/openai/v1/responses`, {
+      method: "POST", headers, body: JSON.stringify({ input: "OK", stream: true }), signal: AbortSignal.timeout(5_000),
+    });
+    const reader = response.body!.getReader();
+    let received = new TextDecoder().decode((await reader.read()).value);
+    if (closeAfterTerminal) {
+      // 终止事件被拆成两块到达，上游随后保持连接不关闭，模拟 Codex 收到 response.completed 就断开。
+      stream.enqueue(encoder.encode(terminal.slice(0, 15)));
+      stream.enqueue(encoder.encode(terminal.slice(15)));
+      while (!received.includes('"type":"response.completed"')) {
+        received += new TextDecoder().decode((await reader.read()).value);
+      }
+    }
+    await reader.cancel();
+    if (!upstreamSignal.aborted) {
+      await once(upstreamSignal, "abort", { signal: AbortSignal.timeout(5_000) });
+    }
+    const log = await loggedRequest(fileLogger);
+    if (closeAfterTerminal) {
+      assert.equal(log.proxyError, undefined);
+      assert.equal(log.response, delta + terminal);
+      assert.match(ui.stream.text, /成功完成消息代理/);
+    } else {
+      assert.equal(log.proxyError?.error.code, "CLIENT_DISCONNECTED");
+      assert.match(ui.stream.text, /消息代理已中断/);
+    }
+  }
+});
 
 test("GPT 请求转发到 Foundry Responses API：替换认证头、不附加 Anthropic 头，未提供模型时使用 GPT 部署", async (t) => {
   const ui = createTestOutput();

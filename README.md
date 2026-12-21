@@ -20,8 +20,10 @@ Copy-Item .env.example .env
 | `DEFAULT_MODEL` | Claude 在 Foundry 中的部署名，默认 `claude-opus-5-5` |
 | `FOUNDRY_OPENAI_ENDPOINT` | Foundry 的 OpenAI Responses 地址（GPT），例如 `https://xxx.services.ai.azure.com/openai/v1/responses`；留空则不启用 GPT |
 | `OPENAI_MODEL` | GPT 在 Foundry 中的部署名，默认 `gpt-6.3-astra` |
+| `OPENAI_MAX_IMAGES` | GPT 单次请求最多保留的图片数，默认 `50`（Azure 上限）；超出时代理把最早的图片替换为文字占位 |
 | `AZURE_TENANT_ID` | Azure 租户 ID |
 | `PORT` | 本地端口，默认 `8787` |
+| `MAX_REQUEST_BODY_MB` | 请求体大小上限（MiB），默认 `256`，最大 `512` |
 
 两个模型使用同一个登录令牌，需要在同一租户内都有 Foundry 访问权限。
 
@@ -79,6 +81,28 @@ copilot --model 'openai-proxy/gpt-6.3-astra' --context long_context --reasoning-
 ```
 
 GPT-6.3 Astra 的 effort 可选 `low`、`medium`、`high`、`xhigh`、`max`，不支持 `none`；单次请求输入超过 272k tokens 时整次请求按长上下文价格计费。控制台的请求记录会显示模型名，便于区分两种流量。
+
+### Codex
+
+Codex 与 Copilot 使用相同的 Responses API，代理不区分客户端。在 `%USERPROFILE%\.codex\config.toml` 中添加 provider，并把 `LOCAL_API_KEY` 写入 `env_key` 指定的环境变量：
+
+```toml
+model = "gpt-6.3-astra"
+model_provider = "foundry-proxy"
+
+[model_providers.foundry-proxy]
+name = "foundry-proxy"
+base_url = "http://127.0.0.1:8787/openai/v1"
+wire_api = "responses"
+env_key = "FOUNDRY_PROXY_KEY"
+```
+
+Codex 每轮都会重发完整历史，浏览器和 computer use 的截图会一直留在请求里：
+
+- Azure 单次请求最多接受 50 张图片，超出会返回 400。代理会把最早的图片按批次替换为文字占位，控制台显示省略数量；日志仍保存 Codex 发来的原始请求。
+- 每张截图约 0.6 MiB，请求体可能远大于 token 数所显示的规模，因此默认上限为 256 MiB。超过上限时，请新开会话或压缩上下文。
+- Codex 收到 `response.completed` 后会立即断开连接，代理按正常完成记录。
+- Codex 可能请求未部署的模型（例如 `gpt-6-luna`），Azure 返回 404 `DeploymentNotFound`。需要时可在 Foundry 部署同名模型。
 
 ### Claude Code
 
